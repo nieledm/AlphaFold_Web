@@ -1,5 +1,7 @@
 from flask import render_template, session, redirect, url_for, flash, request, jsonify, current_app
-from database import get_db_connection
+from sqlalchemy import func
+from db import session_scope
+from models import Upload, User
 from apps.logs.utils import log_action
 from .utils import get_system_status, get_job_counts, get_pending_jobs, parse_system_status, get_slurm_job_status, check_job_completed_on_server
 from datetime import datetime, timedelta
@@ -21,32 +23,24 @@ def status():
         status = parse_system_status(raw_status)
         
         # Contagens do banco
-        conn = get_db_connection()
-        
-        # Jobs em processamento
-        running_jobs = conn.execute("""
-            SELECT uploads.base_name, uploads.job_id, uploads.created_at, users.name as user_name
-            FROM uploads 
-            JOIN users ON uploads.user_id = users.id 
-            WHERE uploads.status = 'PROCESSANDO'
-            ORDER BY uploads.created_at DESC
-        """).fetchall()
-        
-        # Jobs pendentes
-        pending_jobs = conn.execute("""
-            SELECT uploads.id, uploads.base_name, uploads.job_id, uploads.created_at, users.name as user_name
-            FROM uploads 
-            JOIN users ON uploads.user_id = users.id 
-            WHERE uploads.status = 'PENDENTE'
-            ORDER BY uploads.created_at ASC
-        """).fetchall()
-        
-        # Contagens totais
-        total_jobs = conn.execute("SELECT COUNT(*) FROM uploads").fetchone()[0]
-        completed_count = conn.execute("SELECT COUNT(*) FROM uploads WHERE status = 'COMPLETO'").fetchone()[0]
-        error_count = conn.execute("SELECT COUNT(*) FROM uploads WHERE status = 'ERRO'").fetchone()[0]
-        
-        conn.close()
+        with session_scope() as s:
+            running_rows = (s.query(Upload.base_name, Upload.job_id, Upload.created_at,
+                                    User.name.label('user_name'))
+                            .join(User, Upload.user_id == User.id)
+                            .filter(Upload.status == 'PROCESSANDO')
+                            .order_by(Upload.created_at.desc()).all())
+            running_jobs = [dict(r._mapping) for r in running_rows]
+
+            pending_rows = (s.query(Upload.id, Upload.base_name, Upload.job_id,
+                                    Upload.created_at, User.name.label('user_name'))
+                            .join(User, Upload.user_id == User.id)
+                            .filter(Upload.status == 'PENDENTE')
+                            .order_by(Upload.created_at.asc()).all())
+            pending_jobs = [dict(r._mapping) for r in pending_rows]
+
+            total_jobs = s.query(func.count()).select_from(Upload).scalar()
+            completed_count = s.query(func.count()).select_from(Upload).filter(Upload.status == 'COMPLETO').scalar()
+            error_count = s.query(func.count()).select_from(Upload).filter(Upload.status == 'ERRO').scalar()
         
         # Contar jobs Slurm por status
         slurm_running_count = len([j for j in status.get('slurm_queue', []) if j.get('state') in ['RUNNING', 'R']])
@@ -82,10 +76,9 @@ def cancel_job(base_name):
         flash("Acesso negado", "danger")
         return redirect(url_for('monitor.status'))
 
-    conn = get_db_connection()
-    conn.execute("UPDATE uploads SET status = 'CANCELADO' WHERE base_name = ? AND status = 'PENDENTE'", (base_name,))
-    conn.commit()
-    conn.close()
+    with session_scope() as s:
+        s.query(Upload).filter(Upload.base_name == base_name,
+                               Upload.status == 'PENDENTE').update({Upload.status: 'CANCELADO'})
 
     log_action(session.get("user_id"), "Job cancelado", base_name)
     flash(f"Job {base_name} cancelado.", "info")
@@ -98,17 +91,16 @@ def force_cancel_job(base_name):
         flash("Acesso negado", "danger")
         return redirect(url_for('monitor.status'))
 
-    conn = get_db_connection()
-    job = conn.execute("SELECT * FROM uploads WHERE base_name = ? AND status = 'PROCESSANDO'", (base_name,)).fetchone()
-    
-    if not job:
-        flash("Job não encontrado ou não está em processamento.", "warning")
-        return redirect(url_for('monitor.status'))
+    with session_scope() as s:
+        job = (s.query(Upload.id)
+                 .filter(Upload.base_name == base_name, Upload.status == 'PROCESSANDO')
+                 .first())
+        if not job:
+            flash("Job não encontrado ou não está em processamento.", "warning")
+            return redirect(url_for('monitor.status'))
 
-    # Marcar como CANCELADO à força
-    conn.execute("UPDATE uploads SET status = 'CANCELADO' WHERE base_name = ?", (base_name,))
-    conn.commit()
-    conn.close()
+        # Marcar como CANCELADO à força
+        s.query(Upload).filter(Upload.base_name == base_name).update({Upload.status: 'CANCELADO'})
 
     log_action(session.get("user_id"), "Cancelamento forçado", base_name)
     flash(f"Job {base_name} cancelado à força.", "info")
@@ -122,13 +114,10 @@ def increase_priority(base_name):
         flash("Acesso negado", "danger")
         return redirect(url_for('monitor.status'))
 
-    conn = get_db_connection()
-    conn.execute(
-        "UPDATE uploads SET priority = priority + 1 WHERE base_name = ? AND status = 'PENDENTE'",
-        (base_name,)
-    )
-    conn.commit()
-    conn.close()
+    with session_scope() as s:
+        s.query(Upload).filter(Upload.base_name == base_name,
+                               Upload.status == 'PENDENTE').update(
+            {Upload.priority: Upload.priority + 1})
 
     log_action(session.get("user_id"), "Prioridade aumentada", base_name)
     flash(f"Prioridade do job {base_name} aumentada.", "info")
@@ -159,16 +148,11 @@ def cleanup_stuck_jobs():
         return redirect(url_for('monitor.status'))
     
     try:
-        conn = get_db_connection()
-        
-        # Conta jobs PROCESSANDO
-        stuck_count = conn.execute("SELECT COUNT(*) FROM uploads WHERE status = 'PROCESSANDO'").fetchone()[0]
-        
-        # Reseta para PENDENTE
-        conn.execute("UPDATE uploads SET status = 'PENDENTE' WHERE status = 'PROCESSANDO'")
-        conn.commit()
-        conn.close()
-        
+        with session_scope() as s:
+            stuck_count = (s.query(func.count()).select_from(Upload)
+                           .filter(Upload.status == 'PROCESSANDO').scalar())
+            s.query(Upload).filter(Upload.status == 'PROCESSANDO').update({Upload.status: 'PENDENTE'})
+
         flash(f'{stuck_count} jobs presos foram resetados para PENDENTE', 'success')
         log_action(session.get('user_id'), 'Cleanup manual', f'Resetados {stuck_count} jobs')
         
@@ -180,32 +164,23 @@ def cleanup_stuck_jobs():
 @monitor_bp.route('/debug_queue')
 def debug_queue():
     """Endpoint para debug da fila de jobs"""
-    conn = get_db_connection()
-    
-    # Status dos jobs
-    status_counts = conn.execute("""
-        SELECT status, COUNT(*) as count 
-        FROM uploads 
-        GROUP BY status
-    """).fetchall()
-    
-    # Últimos 10 jobs
-    recent_jobs = conn.execute("""
-        SELECT base_name, status, job_id, created_at, user_id 
-        FROM uploads 
-        ORDER BY created_at DESC 
-        LIMIT 10
-    """).fetchall()
-    
+    with session_scope() as s:
+        status_rows = (s.query(Upload.status, func.count().label('count'))
+                         .group_by(Upload.status).all())
+        status_counts = {status: count for status, count in status_rows}
+
+        recent_rows = (s.query(Upload.base_name, Upload.status, Upload.job_id,
+                               Upload.created_at, Upload.user_id)
+                         .order_by(Upload.created_at.desc()).limit(10).all())
+        recent_jobs = [dict(r._mapping) for r in recent_rows]
+
     # Obter status atual do Slurm
     from apps.monitor.utils import get_slurm_queue
     slurm_queue = get_slurm_queue()
-    
-    conn.close()
-    
+
     return jsonify({
-        'status_counts': dict(status_counts),
-        'recent_jobs': [dict(job) for job in recent_jobs],
+        'status_counts': status_counts,
+        'recent_jobs': recent_jobs,
         'slurm_queue': slurm_queue,
         'total_jobs': len(slurm_queue)
     })
@@ -226,14 +201,10 @@ def cancel_slurm_job(job_id):
         
         if result.returncode == 0:
             # Atualiza status no banco
-            conn = get_db_connection()
-            conn.execute(
-                "UPDATE uploads SET status = 'CANCELADO', updated_at = ? WHERE job_id = ?",
-                (datetime.now().isoformat(), job_id)
-            )
-            conn.commit()
-            conn.close()
-            
+            with session_scope() as s:
+                s.query(Upload).filter(Upload.job_id == job_id).update(
+                    {Upload.status: 'CANCELADO', Upload.updated_at: datetime.now().isoformat()})
+
             flash(f'Job {job_id} cancelado com sucesso', 'success')
         else:
             flash(f'Erro ao cancelar job: {result.stderr}', 'danger')
@@ -253,14 +224,10 @@ def prioritize_slurm_job(job_id):
     try:
         # No Slurm, pode-se usar 'scontrol hold' e 'release' para gerenciar prioridade
         # Ou ajustar a data no banco para prioridade no sistema
-        conn = get_db_connection()
-        conn.execute(
-            "UPDATE uploads SET created_at = ? WHERE job_id = ?",
-            ((datetime.now() - timedelta(days=365)).isoformat(), job_id)
-        )
-        conn.commit()
-        conn.close()
-        
+        with session_scope() as s:
+            s.query(Upload).filter(Upload.job_id == job_id).update(
+                {Upload.created_at: (datetime.now() - timedelta(days=365)).isoformat()})
+
         flash(f'Job {job_id} priorizado', 'success')
         
     except Exception as e:
@@ -288,18 +255,13 @@ def emergency_fix_page():
         flash('Acesso negado', 'danger')
         return redirect(url_for('monitor.status'))
     
-    conn = get_db_connection()
-    
-    # Jobs problemáticos
-    stuck_jobs = conn.execute("""
-        SELECT id, base_name, job_id, status, created_at, user_id 
-        FROM uploads 
-        WHERE status IN ('PROCESSANDO', 'PENDENTE')
-        ORDER BY created_at DESC
-    """).fetchall()
-    
-    conn.close()
-    
+    with session_scope() as s:
+        stuck_rows = (s.query(Upload.id, Upload.base_name, Upload.job_id,
+                              Upload.status, Upload.created_at, Upload.user_id)
+                        .filter(Upload.status.in_(['PROCESSANDO', 'PENDENTE']))
+                        .order_by(Upload.created_at.desc()).all())
+        stuck_jobs = [dict(r._mapping) for r in stuck_rows]
+
     return render_template('emergency_fix.html',
                          titulo='Fix de Emergência',
                          active_page='status',
@@ -318,14 +280,10 @@ def force_update_status():
     base_name = data.get('base_name')
     
     try:
-        conn = get_db_connection()
-        conn.execute(
-            "UPDATE uploads SET status = ?, updated_at = ? WHERE id = ?",
-            (new_status, datetime.now().isoformat(), job_id)
-        )
-        conn.commit()
-        conn.close()
-        
+        with session_scope() as s:
+            s.query(Upload).filter(Upload.id == job_id).update(
+                {Upload.status: new_status, Upload.updated_at: datetime.now().isoformat()})
+
         # Log
         log_action(session.get('user_id'), f'Status forçado para {new_status}', base_name)
         
@@ -343,7 +301,11 @@ def cancel_job_ssh():
     data = request.get_json()
     slurm_job_id = data.get('job_id')
     base_name = data.get('base_name')
-    
+
+    # Hardening: job_id entra em comando remoto; exige numerico (evita injecao de shell).
+    if not (slurm_job_id and str(slurm_job_id).strip().isdigit()):
+        return jsonify({'error': 'job_id inválido'}), 400
+
     try:
         # Conecta via SSH e cancela
         from conections import get_ssh_connection
@@ -358,14 +320,10 @@ def cancel_job_ssh():
         
         if exit_status == 0:
             # Atualiza no banco
-            conn = get_db_connection()
-            conn.execute(
-                "UPDATE uploads SET status = 'CANCELADO', updated_at = ? WHERE job_id = ?",
-                (datetime.now().isoformat(), slurm_job_id)
-            )
-            conn.commit()
-            conn.close()
-            
+            with session_scope() as s:
+                s.query(Upload).filter(Upload.job_id == slurm_job_id).update(
+                    {Upload.status: 'CANCELADO', Upload.updated_at: datetime.now().isoformat()})
+
             log_action(session.get('user_id'), 'Job cancelado via SSH', f'{base_name} (Slurm: {slurm_job_id})')
             
             return jsonify({'success': True, 'message': f'Job {slurm_job_id} cancelado com sucesso'})

@@ -4,8 +4,11 @@ import time
 import shlex
 import pytz
 from datetime import datetime, timedelta
-from database import get_db_connection
-from config import ALPHAFOLD_INPUT_BASE, ALPHAFOLD_OUTPUT_BASE, ALPHAFOLD_PARAMS, ALPHAFOLD_DB, ALPHAFOLD_PREDICTION, app
+from sqlalchemy import func
+from db import session_scope
+from models import Upload, User
+from config import app
+from apps.configuration.settings_store import get_setting
 from apps.logs.utils import log_action
 from apps.emails.utils import send_processing_complete_email
 from conections import get_ssh_connection
@@ -197,17 +200,11 @@ def parse_slurm_queue_output(output):
 
 def get_job_counts():
     """Obtém contagem de jobs por status"""
-    conn = get_db_connection()
-    cursor = conn.cursor()
-    
-    cursor.execute("""
-        SELECT status, COUNT(*) as count 
-        FROM uploads 
-        GROUP BY status
-    """)
-    counts = dict(cursor.fetchall())
-    conn.close()
-    
+    with session_scope() as s:
+        rows = (s.query(Upload.status, func.count().label('count'))
+                  .group_by(Upload.status).all())
+        counts = {status: count for status, count in rows}
+
     # Calcular contadores esperados
     running_count = counts.get('PROCESSANDO', 0)
     pending_count = counts.get('PENDENTE', 0)
@@ -218,21 +215,14 @@ def get_job_counts():
 
 def get_pending_jobs():
     """Obtém lista de jobs pendentes"""
-    conn = get_db_connection()
-    cursor = conn.cursor()
-    
-    cursor.execute("""
-        SELECT uploads.id, uploads.base_name, uploads.job_id, uploads.created_at, users.name 
-        FROM uploads 
-        JOIN users ON uploads.user_id = users.id 
-        WHERE uploads.status = 'PENDENTE' 
-        ORDER BY uploads.created_at ASC
-    """)
-    
-    jobs = cursor.fetchall()
-    conn.close()
-    
-    return [dict(zip(['id', 'base_name', 'job_id', 'created_at', 'user_name'], job)) for job in jobs] 
+    with session_scope() as s:
+        rows = (s.query(Upload.id, Upload.base_name, Upload.job_id,
+                        Upload.created_at, User.name.label('user_name'))
+                  .join(User, Upload.user_id == User.id)
+                  .filter(Upload.status == 'PENDENTE')
+                  .order_by(Upload.created_at.asc())
+                  .all())
+        return [dict(r._mapping) for r in rows]
 
 # ==============================================================
 # MONITOR SLURM
@@ -457,108 +447,92 @@ def get_slurm_queue():
 def update_job_status_from_slurm():
     """Atualiza status dos jobs no banco baseado no Slurm"""
     try:
-        from datetime import datetime # Garantindo o import do datetime
-        conn = get_db_connection()
-        cursor = conn.cursor()
-        
-        # Busca jobs com job_id preenchido
-        cursor.execute("""
-            SELECT id, base_name, job_id, status, user_id
-            FROM uploads 
-            WHERE job_id IS NOT NULL AND status IN ('PENDENTE', 'PROCESSANDO')
-        """)
-        
-        jobs = cursor.fetchall()
+        from datetime import datetime  # Garantindo o import do datetime
         updated_count = 0
-        
-        for job_id, base_name, slurm_job_id, current_status, user_id in jobs:
-            slurm_status = None
-            
-            try:
-                slurm_status = get_slurm_job_status(slurm_job_id)
-                print(f"[DEBUG] Job {slurm_job_id} -> Slurm status: {slurm_status}")
-            except Exception as e:
-                print(f"[ERROR] Erro ao obter status para job {slurm_job_id}: {e}")
-                new_status = 'ERRO'
-                
-                cursor.execute(
-                    "UPDATE uploads SET status = ?, updated_at = ?, error_log = ? WHERE id = ?",
-                    (new_status, datetime.now().isoformat(), f"Erro ao obter status: {e}", job_id)
-                )
-                updated_count += 1
-                continue
-            
-            # SE slurm_status for None, vazio, ou erro no Slurm
-            if not slurm_status:
-                print(f"[WARNING] Status vazio para job {slurm_job_id}. Verificando se job existe...")
-                
-                # Se sumiu do Slurm (mesmo se estava PENDENTE ou PROCESSANDO), vamos validar se gerou output
-                if check_job_completed_on_server(base_name, user_id):
+        finished_jobs = []  # (slurm_job_id, base_name, user_id, new_status) p/ ler logs apos commit
+
+        with session_scope() as s:
+            jobs = (s.query(Upload.id, Upload.base_name, Upload.job_id,
+                            Upload.status, Upload.user_id)
+                      .filter(Upload.job_id.isnot(None),
+                              Upload.status.in_(['PENDENTE', 'PROCESSANDO']))
+                      .all())
+
+            for job_id, base_name, slurm_job_id, current_status, user_id in jobs:
+                slurm_status = None
+
+                try:
+                    slurm_status = get_slurm_job_status(slurm_job_id)
+                    print(f"[DEBUG] Job {slurm_job_id} -> Slurm status: {slurm_status}")
+                except Exception as e:
+                    print(f"[ERROR] Erro ao obter status para job {slurm_job_id}: {e}")
+                    s.query(Upload).filter(Upload.id == job_id).update({
+                        Upload.status: 'ERRO',
+                        Upload.updated_at: datetime.now().isoformat(),
+                        Upload.error_log: f"Erro ao obter status: {e}",
+                    })
+                    updated_count += 1
+                    continue
+
+                # SE slurm_status for None, vazio, ou erro no Slurm
+                if not slurm_status:
+                    print(f"[WARNING] Status vazio para job {slurm_job_id}. Verificando se job existe...")
+                    # Se sumiu do Slurm, validar se gerou output
+                    if check_job_completed_on_server(base_name, user_id):
+                        new_status = 'COMPLETO'
+                    else:
+                        new_status = 'ERRO'
+
+                    s.query(Upload).filter(Upload.id == job_id).update({
+                        Upload.status: new_status,
+                        Upload.updated_at: datetime.now().isoformat(),
+                    })
+                    print(f"[AUTO-FIX] Job {base_name} marcado como {new_status} (não encontrado no Slurm)")
+                    updated_count += 1
+                    continue
+
+                # Mapear status Slurm para nossos status
+                new_status = current_status  # Mantém o atual por padrão
+                if slurm_status in ['PENDING', 'PD', 'CF', 'S']:
+                    new_status = 'PENDENTE'
+                elif slurm_status in ['RUNNING', 'R', 'ST', 'CG']:
+                    new_status = 'PROCESSANDO'
+                elif slurm_status in ['COMPLETED', 'CD']:
                     new_status = 'COMPLETO'
-                else:
-                    # Se não gerou arquivo de saída e sumiu do Slurm, deu erro.
+                elif slurm_status in ['FAILED', 'F', 'TO', 'NF', 'CA', 'DL', 'OUT_OF_MEMORY', 'OOM', 'NODE_FAIL', 'PREEMPTED', 'PR']:
                     new_status = 'ERRO'
-                
-                cursor.execute(
-                    "UPDATE uploads SET status = ?, updated_at = ? WHERE id = ?",
-                    (new_status, datetime.now().isoformat(), job_id)
-                )
-                
-                print(f"[AUTO-FIX] Job {base_name} marcado como {new_status} (não encontrado no Slurm)")
-                updated_count += 1
-                continue
-            
-            # Mapear status Slurm para nossos status
-            new_status = current_status  # Mantém o atual por padrão
-            
-            # CORREÇÃO AQUI: Adicionado os códigos de OOM e Preempted do Slurm
-            if slurm_status in ['PENDING', 'PD', 'CF', 'S']:
-                new_status = 'PENDENTE'
-            elif slurm_status in ['RUNNING', 'R', 'ST', 'CG']:
-                new_status = 'PROCESSANDO'
-            elif slurm_status in ['COMPLETED', 'CD']:
-                new_status = 'COMPLETO'
-            elif slurm_status in ['FAILED', 'F', 'TO', 'NF', 'CA', 'DL', 'OUT_OF_MEMORY', 'OOM', 'NODE_FAIL', 'PREEMPTED', 'PR']:
-                new_status = 'ERRO'
-            
-            # Atualizar se mudou
-            if new_status != current_status:
-                updated_at = datetime.now().isoformat()
-                
-                # Se for erro de memória (OOM), é legal já gravar no banco o motivo
-                error_msg = "Job falhou por falta de memória (OOM)." if slurm_status in ['OUT_OF_MEMORY', 'OOM'] else None
-                
-                if error_msg:
-                    cursor.execute(
-                        "UPDATE uploads SET status = ?, updated_at = ?, error_log = ? WHERE id = ?",
-                        (new_status, updated_at, error_msg, job_id)
+
+                # Atualizar se mudou
+                if new_status != current_status:
+                    updated_at = datetime.now().isoformat()
+                    # Se for erro de memória (OOM), grava o motivo
+                    error_msg = "Job falhou por falta de memória (OOM)." if slurm_status in ['OUT_OF_MEMORY', 'OOM'] else None
+
+                    values = {Upload.status: new_status, Upload.updated_at: updated_at}
+                    if error_msg:
+                        values[Upload.error_log] = error_msg
+                    s.query(Upload).filter(Upload.id == job_id).update(values)
+
+                    log_action(
+                        user_id,
+                        f'Status atualizado: {current_status} → {new_status} ({slurm_status})',
+                        f'Job {base_name} (Slurm: {slurm_job_id})'
                     )
-                else:
-                    cursor.execute(
-                        "UPDATE uploads SET status = ?, updated_at = ? WHERE id = ?",
-                        (new_status, updated_at, job_id)
-                    )
-                
-                # Log da mudança
-                log_action(
-                    user_id, 
-                    f'Status atualizado: {current_status} → {new_status} ({slurm_status})', 
-                    f'Job {base_name} (Slurm: {slurm_job_id})'
-                )
-                
-                print(f"[SLURM MONITOR] Job {base_name} atualizado: {current_status} -> {new_status}")
-                updated_count += 1
-                
-                # Se terminou, verificar output
-                if new_status in ['COMPLETO', 'ERRO']:
-                    check_job_output(slurm_job_id, base_name, user_id, new_status)
-        
-        conn.commit()
-        conn.close()
-        
+                    print(f"[SLURM MONITOR] Job {base_name} atualizado: {current_status} -> {new_status}")
+                    updated_count += 1
+
+                    # Se terminou, verifica os logs DEPOIS do commit (evita lock/deadlock)
+                    if new_status in ['COMPLETO', 'ERRO']:
+                        finished_jobs.append((slurm_job_id, base_name, user_id, new_status))
+
+        # Fora do session_scope: a transacao ja commitou, entao check_job_output
+        # (que abre sua propria sessao) nao disputa lock com a sessao acima.
+        for sj, bn, uid, st in finished_jobs:
+            check_job_output(sj, bn, uid, st)
+
         if updated_count > 0:
             print(f"[SLURM MONITOR] {updated_count} jobs atualizados")
-            
+
     except Exception as e:
         print(f"[SLURM MONITOR] Erro ao atualizar status: {e}")
         import traceback
@@ -571,21 +545,18 @@ def check_job_completed_on_server(base_name, user_id):
         import paramiko
         
         user_name = None
-        conn = get_db_connection()
-        cursor = conn.cursor()
-        cursor.execute("SELECT name FROM users WHERE id = ?", (user_id,))
-        user = cursor.fetchone()
+        with session_scope() as s:
+            user = s.query(User.name).filter(User.id == user_id).first()
         if user:
             user_name = sanitize_username(user[0])
-        conn.close()
-        
+
         if not user_name:
             return False
             
         ssh = get_ssh_connection()
         
         # Verifica se o diretório de output existe e tem arquivos
-        output_dir = f"{ALPHAFOLD_OUTPUT_BASE}/{user_name}/{base_name}/{ALPHAFOLD_PREDICTION}"
+        output_dir = f"{get_setting('ALPHAFOLD_OUTPUT_BASE')}/{user_name}/{base_name}/{get_setting('ALPHAFOLD_PREDICTION')}"
         check_cmd = f"if [ -d \"{output_dir}\" ]; then find \"{output_dir}\" -name \"*.cif\" -o -name \"*.pdb\" | head -1 | wc -l; else echo 0; fi"
         
         stdin, stdout, stderr = ssh.exec_command(check_cmd)
@@ -610,16 +581,13 @@ def check_job_output(job_id, base_name, user_id, status):
     try:
         base_name = safe_component(base_name, "base_name")
 
-        conn = get_db_connection()
-        cursor = conn.cursor()
-        cursor.execute("SELECT name FROM users WHERE id = ?", (user_id,))
-        row = cursor.fetchone()
-        conn.close()
+        with session_scope() as s:
+            row = s.query(User.name).filter(User.id == user_id).first()
         if not row:
             return
         user_name = sanitize_username(row[0])
 
-        sbatch_dir = posixpath.join(ALPHAFOLD_OUTPUT_BASE, user_name, "_slurm")
+        sbatch_dir = posixpath.join(get_setting("ALPHAFOLD_OUTPUT_BASE"), user_name, "_slurm")
         prefix = f"af_{base_name}_"
 
         ssh = get_ssh_connection()
@@ -646,13 +614,9 @@ def check_job_output(job_id, base_name, user_id, status):
                         or 'ERROR' in log_text.upper()
                         or 'TRACEBACK' in log_text.upper())
         if log_text and looks_failed:
-            conn = get_db_connection()
-            conn.execute(
-                "UPDATE uploads SET status = 'ERRO', error_log = ? WHERE base_name = ?",
-                (log_text[-8000:], base_name)
-            )
-            conn.commit()
-            conn.close()
+            with session_scope() as s:
+                s.query(Upload).filter(Upload.base_name == base_name).update(
+                    {Upload.status: 'ERRO', Upload.error_log: log_text[-8000:]})
             log_action(user_id, 'Log de erro capturado', base_name)
 
     except Exception as e:
@@ -664,23 +628,14 @@ def check_job_output(job_id, base_name, user_id, status):
 
 def get_next_job():
     """Obtém o próximo job a ser executado baseado em prioridade"""
-    conn = get_db_connection()
-    cursor = conn.cursor()
-    
-    # Prioridade: jobs mais antigos primeiro
-    cursor.execute("""
-        SELECT uploads.id, uploads.base_name, uploads.job_id, uploads.user_id, users.email
-        FROM uploads 
-        JOIN users ON uploads.user_id = users.id 
-        WHERE uploads.status = 'PENDENTE' 
-        AND uploads.job_id IS NOT NULL
-        ORDER BY uploads.created_at ASC
-        LIMIT 1
-    """)
-    
-    job = cursor.fetchone()
-    conn.close()
-    
+    with session_scope() as s:
+        job = (s.query(Upload.id, Upload.base_name, Upload.job_id,
+                       Upload.user_id, User.email)
+                 .join(User, Upload.user_id == User.id)
+                 .filter(Upload.status == 'PENDENTE', Upload.job_id.isnot(None))
+                 .order_by(Upload.created_at.asc())
+                 .first())
+
     if job:
         return {
             'id': job[0],
@@ -708,13 +663,9 @@ def update_job_priority(job_id, priority_change):
     else:
         return False
 
-    conn = get_db_connection()
-    cursor = conn.cursor()
-    cursor.execute("UPDATE uploads SET created_at = ? WHERE id = ?", (new_date, job_id))
-    cursor.execute("SELECT job_id FROM uploads WHERE id = ?", (job_id,))
-    row = cursor.fetchone()
-    conn.commit()
-    conn.close()
+    with session_scope() as s:
+        s.query(Upload).filter(Upload.id == job_id).update({Upload.created_at: new_date})
+        row = s.query(Upload.job_id).filter(Upload.id == job_id).first()
 
     slurm_job_id = row[0] if row else None
     if slurm_job_id and str(slurm_job_id).strip().isdigit():
@@ -729,22 +680,15 @@ def update_job_priority(job_id, priority_change):
 def cancel_job(job_id, user_id=None):
     """Cancela um job no Slurm (via canal blindado af_control)."""
     try:
-        conn = get_db_connection()
-        cursor = conn.cursor()
-
-        cursor.execute(
-            "SELECT job_id, base_name, user_id FROM uploads WHERE id = ?",
-            (job_id,)
-        )
-        result = cursor.fetchone()
+        with session_scope() as s:
+            result = (s.query(Upload.job_id, Upload.base_name, Upload.user_id)
+                        .filter(Upload.id == job_id).first())
         if not result:
-            conn.close()
             return False, "Job nao encontrado"
 
         slurm_job_id, base_name, owner_id = result
 
         if user_id and owner_id != user_id:
-            conn.close()
             return False, "Permissao negada: voce nao e o dono deste job"
 
         cancelled = True
@@ -756,16 +700,12 @@ def cancel_job(job_id, user_id=None):
                 cancelled, msg = False, str(e)
 
         if not cancelled:
-            conn.close()
             return False, f"Erro ao cancelar job: {msg}"
 
-        cursor.execute(
-            "UPDATE uploads SET status = 'CANCELADO', updated_at = ? WHERE id = ?",
-            (datetime.now().isoformat(), job_id)
-        )
-        conn.commit()
+        with session_scope() as s:
+            s.query(Upload).filter(Upload.id == job_id).update(
+                {Upload.status: 'CANCELADO', Upload.updated_at: datetime.now().isoformat()})
         log_action(user_id or 0, 'Job cancelado', f'{base_name} (Slurm: {slurm_job_id})')
-        conn.close()
         return True, f"Job {slurm_job_id} cancelado com sucesso"
 
     except Exception as e:

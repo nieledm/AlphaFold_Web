@@ -45,4 +45,5 @@ EXPOSE 5055
 # - Usa a porta 5055 (para bater com o expose)
 # - Usa worker eventlet (para o SocketIO funcionar)
 # - Apenas 1 worker é recomendado para SocketIO (a não ser que use Redis)
-CMD ["gunicorn", "--worker-class", "eventlet", "-w", "1", "-b", "0.0.0.0:5055", "app:app"]
+# O entrypoint espera o MySQL, cria o schema (create_all) e sobe o gunicorn.
+CMD ["bash", "/app/entrypoint.sh"]

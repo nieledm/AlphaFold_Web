@@ -2,14 +2,15 @@ from flask import render_template, redirect, url_for, flash, request, session, g
 from threading import Thread
 from datetime import datetime
 import os, io, json, pytz, tempfile, zipfile, paramiko, stat, shlex, posixpath  #, pwd, grp
-from database import get_db_connection
+from db import session_scope
+from models import Upload, User, Log
 from conections import get_ssh_connection
 
 from apps.logs.utils import log_action
 from apps.autentication.utils import admin_required, login_required
 from apps.slurm.job_submitter import submit_slurm_job
 from apps.slurm.validation import sanitize_username, make_job_names, validate_af_json, safe_component
-from config import ALPHAFOLD_INPUT_BASE, ALPHAFOLD_OUTPUT_BASE, ALPHAFOLD_PARAMS, ALPHAFOLD_DB, ALPHAFOLD_PREDICTION
+from apps.configuration.settings_store import get_setting
 from apps.configuration.env_editor import remote_join
 
 from .utils import run_alphafold_in_background
@@ -234,8 +235,8 @@ def upload_file():
 
         sftp = ssh.open_sftp()
 
-        input_subdir = posixpath.join(ALPHAFOLD_INPUT_BASE, user_name_clean)
-        output_user_dir = posixpath.join(ALPHAFOLD_OUTPUT_BASE, user_name_clean)
+        input_subdir = posixpath.join(get_setting("ALPHAFOLD_INPUT_BASE"), user_name_clean)
+        output_user_dir = posixpath.join(get_setting("ALPHAFOLD_OUTPUT_BASE"), user_name_clean)
         output_subdir = posixpath.join(output_user_dir, base_name)
 
         mkdir_command = "mkdir -p {} {} {}".format(
@@ -258,15 +259,15 @@ def upload_file():
         job_id = submit_slurm_job(user_name_clean, safe_filename, base_name)
 
         # Salva no banco de dados
-        conn = get_db_connection()
-        conn.execute(
-            """INSERT INTO uploads
-               (user_id, file_name, base_name, status, job_id, created_at)
-               VALUES (?, ?, ?, ?, ?, ?)""",
-            (session['user_id'], safe_filename, base_name, 'PENDENTE', job_id, now_str)
-        )
-        conn.commit()
-        conn.close()
+        with session_scope() as s:
+            s.add(Upload(
+                user_id=session['user_id'],
+                file_name=safe_filename,
+                base_name=base_name,
+                status='PENDENTE',
+                job_id=job_id,
+                created_at=now_str,
+            ))
 
         ssh.close()
 
@@ -300,7 +301,7 @@ def download_result(base_name):
         ssh = get_ssh_connection()
 
         sftp = ssh.open_sftp()
-        remote_folder = f"{ALPHAFOLD_OUTPUT_BASE}/{sanitize_username(user_name)}/{base_name}/{ALPHAFOLD_PREDICTION}"
+        remote_folder = f"{get_setting('ALPHAFOLD_OUTPUT_BASE')}/{sanitize_username(user_name)}/{base_name}/{get_setting('ALPHAFOLD_PREDICTION')}"
 
         try:
             remote_files = sftp.listdir(remote_folder)
@@ -369,17 +370,16 @@ def delete_result(base_name):
         sftp = ssh.open_sftp()
         
         user_dir = sanitize_username(user_name)
-        target_dir = f"{ALPHAFOLD_OUTPUT_BASE}/{user_dir}/{base_name}"
+        target_dir = f"{get_setting('ALPHAFOLD_OUTPUT_BASE')}/{user_dir}/{base_name}"
 
         target_dir_ssh = shlex.quote(target_dir)
         ssh.exec_command(f"rm -rf {target_dir_ssh}")
 
         # ssh.exec_command(f"rm -rf '{target_dir}'")
 
-        conn = get_db_connection()
-        conn.execute("UPDATE uploads SET status='EXCLUIDO' WHERE base_name = ?", (base_name,))
-        conn.commit()
-        conn.close()
+        with session_scope() as s:
+            s.query(Upload).filter(Upload.base_name == base_name).update(
+                {Upload.status: 'EXCLUIDO'})
 
         sftp.close()
         ssh.close()
@@ -403,22 +403,19 @@ def export_data():
         return redirect(url_for('users.dashboard'))
 
     try:
-        conn = get_db_connection()
         data_to_export = {}
+        with session_scope() as s:
+            users = s.query(User.id, User.name, User.email,
+                            User.is_admin, User.is_active).all()
+            data_to_export['users'] = [dict(r._mapping) for r in users]
 
-        # Exportar users
-        users = conn.execute('SELECT id, name, email, is_admin, is_active FROM users').fetchall()
-        data_to_export['users'] = [dict(row) for row in users]
+            uploads = s.query(Upload.id, Upload.user_id, Upload.file_name,
+                              Upload.base_name, Upload.status, Upload.created_at).all()
+            data_to_export['uploads'] = [dict(r._mapping) for r in uploads]
 
-        # Exportar uploads
-        uploads = conn.execute('SELECT id, user_id, file_name, base_name, status, created_at FROM uploads').fetchall()
-        data_to_export['uploads'] = [dict(row) for row in uploads]
-
-        # Exportar logs
-        logs = conn.execute('SELECT id, user_id, action, timestamp, details FROM logs').fetchall()
-        data_to_export['logs'] = [dict(row) for row in logs]
-
-        conn.close()
+            logs = s.query(Log.id, Log.user_id, Log.action,
+                           Log.timestamp, Log.details).all()
+            data_to_export['logs'] = [dict(r._mapping) for r in logs]
 
         # Salva o JSON em um arquivo temporário
         json_file_path = tempfile.NamedTemporaryFile(delete=False, suffix='.json').name

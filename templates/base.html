@@ -37,6 +37,9 @@
       <!-- Informações do usuário e botão de logout -->
       <div class="user-info d-flex align-items-center">
         <span class="usuario-logado me-3">{{ nome_usuario }}</span>
+        <a href="{{ url_for('aut.trocar_senha') }}" title="Trocar senha" class="btn d-flex align-items-center me-2">
+          <i class="fas fa-key"></i>
+        </a>
         <a href="{{ url_for('aut.logout') }}" title="Logout" class="btn d-flex align-items-center">
           <img src="{{ url_for('static', filename='images/logout.png') }}" alt="Sair" style="width: 40px; height: 40px; margin-right: 8px;">
         </a>

@@ -1,5 +1,6 @@
 from flask import render_template, redirect, url_for, flash, session, jsonify
-from database import get_db_connection
+from db import session_scope
+from models import Upload
 from apps.slurm.validation import safe_component
 
 from flask import Blueprint
@@ -15,13 +16,11 @@ def dashboard():
         flash('Por favor, faça login primeiro.', 'warning')
         return redirect(url_for('aut.login'))
 
-    conn = get_db_connection()
-    uploads = conn.execute(
-        "SELECT * FROM uploads WHERE user_id = ? ORDER BY created_at DESC",
-        (session['user_id'],)
-    ).fetchall()
-    conn.close()
-    dict(session)
+    with session_scope() as s:
+        uploads = (s.query(Upload)
+                     .filter(Upload.user_id == session['user_id'])
+                     .order_by(Upload.created_at.desc())
+                     .all())
 
     return render_template('dashboard.html',
                            nome_usuario=session.get('user_name', 'Usuário'),
@@ -43,22 +42,20 @@ def job_log(base_name):
     except ValueError:
         return jsonify({'error': 'Identificador inválido'}), 400
 
-    conn = get_db_connection()
-    row = conn.execute(
-        "SELECT status, error_log, updated_at FROM uploads WHERE base_name = ? AND user_id = ?",
-        (base_name, session['user_id'])
-    ).fetchone()
-    conn.close()
+    with session_scope() as s:
+        up = (s.query(Upload)
+                .filter(Upload.base_name == base_name,
+                        Upload.user_id == session['user_id'])
+                .first())
+        if not up:
+            return jsonify({'error': 'Job não encontrado'}), 404
 
-    if not row:
-        return jsonify({'error': 'Job não encontrado'}), 404
-
-    return jsonify({
-        'base_name': base_name,
-        'status': row['status'],
-        'error_log': row['error_log'] or '',
-        'updated_at': row['updated_at'],
-    })
+        return jsonify({
+            'base_name': base_name,
+            'status': up.status,
+            'error_log': up.error_log or '',
+            'updated_at': up.updated_at,
+        })
 
 
 @users_bp.route('/aviso/<int:aviso_id>')

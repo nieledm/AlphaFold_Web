@@ -1,11 +1,13 @@
 from flask import render_template, session, request, redirect, url_for, flash
 from werkzeug.security import generate_password_hash, check_password_hash
 
-from database import get_db_connection, get_user_by_email
+from database import get_user_by_email
+from db import session_scope
+from models import User
 from apps.emails.utils import send_verification_email, send_admin_notification, send_email
 from apps.logs.utils import log_action
 from config import serializer, app
-from .utils import validar_email, validar_nome, validar_senha
+from .utils import validar_email, validar_nome, validar_senha, login_required
 
 from flask import Blueprint
 aut_bp = Blueprint('aut', __name__, template_folder='../../templates')
@@ -142,15 +144,12 @@ def confirm_email(token):
         name, email, password = user_data['name'], user_data['email'], user_data['password']
         email_for_log = email
 
-        with get_db_connection() as conn:
-            c = conn.cursor()
-            if get_user_by_email(email):
-                flash('Este e-mail já foi confirmado anteriormente.', 'info')
-                return redirect(url_for('aut.login'))
+        if get_user_by_email(email):
+            flash('Este e-mail já foi confirmado anteriormente.', 'info')
+            return redirect(url_for('aut.login'))
 
-            c.execute('INSERT INTO users (name, email, password, is_active) VALUES (?, ?, ?, ?)',
-                      (name, email, password, 0))
-            conn.commit()
+        with session_scope() as s:
+            s.add(User(name=name, email=email, password=password, is_active=0))
         log_action(None, f'Email {email} verificado com sucesso')
         send_admin_notification(name, email)
         flash('E-mail confirmado com sucesso! Aguardando aprovação do administrador.', 'success')
@@ -198,11 +197,47 @@ def resetar_senha(token):
             return render_template('resetar_senha.html')
 
         senha_hash = generate_password_hash(nova_senha)
-        conn = get_db_connection()
-        conn.execute('UPDATE users SET password = ? WHERE email = ?', (senha_hash, email))
-        conn.commit()
-        conn.close()
+        with session_scope() as s:
+            s.query(User).filter(User.email == email).update({User.password: senha_hash})
         flash("Senha redefinida com sucesso.", "success")
         return redirect(url_for('aut.login'))
 
     return render_template('resetar_senha.html')
+
+
+@aut_bp.route('/trocar_senha', methods=['GET', 'POST'])
+@login_required
+def trocar_senha():
+    """Permite ao usuário LOGADO trocar a própria senha (exige a senha atual)."""
+    if request.method == 'POST':
+        senha_atual = request.form.get('senha_atual', '')
+        nova_senha = request.form.get('nova_senha', '')
+        confirmar = request.form.get('confirmar_senha', '')
+
+        user = get_user_by_email(session.get('user_email'))
+        if not user or not check_password_hash(user['password'], senha_atual):
+            flash('Senha atual incorreta.', 'danger')
+            log_action(session.get('user_id'), 'Falha ao trocar senha', 'Senha atual incorreta')
+            return render_template('trocar_senha.html')
+
+        if nova_senha != confirmar:
+            flash('A nova senha e a confirmação não conferem.', 'danger')
+            return render_template('trocar_senha.html')
+
+        if not validar_senha(nova_senha):
+            flash('A senha deve ter no mínimo 8 caracteres, com maiúsculas, minúsculas, números e caracteres especiais.', 'danger')
+            return render_template('trocar_senha.html')
+
+        if check_password_hash(user['password'], nova_senha):
+            flash('A nova senha deve ser diferente da atual.', 'warning')
+            return render_template('trocar_senha.html')
+
+        with session_scope() as s:
+            s.query(User).filter(User.id == user['id']).update(
+                {User.password: generate_password_hash(nova_senha)})
+
+        log_action(session.get('user_id'), 'Senha alterada com sucesso')
+        flash('Senha alterada com sucesso.', 'success')
+        return redirect(url_for('users.dashboard'))
+
+    return render_template('trocar_senha.html')

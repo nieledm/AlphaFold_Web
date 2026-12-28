@@ -1,11 +1,13 @@
 from flask import render_template, redirect, url_for, flash, request, session
 import os
 import shutil
-from database import get_db_connection
+from sqlalchemy import or_
 
+from db import session_scope
+from models import User, Upload, Log
 from apps.logs.utils import log_action
 from apps.autentication.utils import admin_required, login_required
-from config import ALPHAFOLD_INPUT_BASE, ALPHAFOLD_OUTPUT_BASE
+from apps.configuration.settings_store import get_setting
 from apps.emails.utils import send_activation_email
 
 from flask import Blueprint
@@ -22,21 +24,19 @@ def usuarios_ativos():
         return redirect(url_for('users.dashboard'))
 
     search_query = request.args.get('search', '')
-    
-    with get_db_connection() as conn:
-        c = conn.cursor()
-        c.execute('''
-            SELECT id, name, email, is_admin 
-            FROM users 
-            WHERE is_active = 1 AND (name LIKE ? OR email LIKE ?) 
-            ORDER BY name ASC
-        ''', ('%' + search_query + '%', '%' + search_query + '%'))
-        usuarios_ativos = c.fetchall()
-        
+
+    with session_scope() as s:
+        like = f'%{search_query}%'
+        usuarios_ativos = (s.query(User)
+                           .filter(User.is_active == 1,
+                                   or_(User.name.like(like), User.email.like(like)))
+                           .order_by(User.name.asc())
+                           .all())
+
     return render_template('usuarios_ativos.html',
                          titulo='Usuários Ativos',
-                         active_page='ativos', 
-                         usuarios_ativos=usuarios_ativos,                            
+                         active_page='ativos',
+                         usuarios_ativos=usuarios_ativos,
                          search_query=search_query,
                          nome_usuario=session.get('user_name', 'Usuário'))
 
@@ -48,21 +48,19 @@ def usuarios_pendentes():
         return redirect(url_for('users.dashboard'))
 
     search_query = request.args.get('search', '')
-    
-    with get_db_connection() as conn:
-        c = conn.cursor()
-        c.execute('''
-            SELECT id, name, email 
-            FROM users 
-            WHERE is_active = 0 AND (name LIKE ? OR email LIKE ?) 
-            ORDER BY name ASC
-        ''', ('%' + search_query + '%', '%' + search_query + '%'))
-        usuarios_pendentes = c.fetchall()
+
+    with session_scope() as s:
+        like = f'%{search_query}%'
+        usuarios_pendentes = (s.query(User)
+                              .filter(User.is_active == 0,
+                                      or_(User.name.like(like), User.email.like(like)))
+                              .order_by(User.name.asc())
+                              .all())
 
     return render_template('usuarios_pendentes.html',
                          titulo='Usuários Pendentes de Ativação',
-                         active_page='pendentes', 
-                         usuarios_pendentes=usuarios_pendentes, 
+                         active_page='pendentes',
+                         usuarios_pendentes=usuarios_pendentes,
                          search_query=search_query,
                          nome_usuario=session.get('user_name', 'Usuário'))
 
@@ -74,21 +72,19 @@ def usuarios_desativados():
         return redirect(url_for('users.dashboard'))
 
     search_query = request.args.get('search', '')
-    
-    with get_db_connection() as conn:
-        c = conn.cursor()
-        c.execute('''
-            SELECT id, name, email 
-            FROM users 
-            WHERE is_active = 2 AND (name LIKE ? OR email LIKE ?) 
-            ORDER BY name ASC
-        ''', ('%' + search_query + '%', '%' + search_query + '%'))
-        usuarios_desativados = c.fetchall()
+
+    with session_scope() as s:
+        like = f'%{search_query}%'
+        usuarios_desativados = (s.query(User)
+                                .filter(User.is_active == 2,
+                                        or_(User.name.like(like), User.email.like(like)))
+                                .order_by(User.name.asc())
+                                .all())
 
     return render_template('usuarios_desativados.html',
                          titulo='Usuários Desativados',
-                         active_page='desativados', 
-                         usuarios_desativados=usuarios_desativados, 
+                         active_page='desativados',
+                         usuarios_desativados=usuarios_desativados,
                          search_query=search_query,
                          nome_usuario=session.get('user_name', 'Usuário'))
 
@@ -102,25 +98,27 @@ def aprovar_usuario(user_id):
         return redirect(url_for('users.dashboard'))
 
     try:
-        with get_db_connection() as conn:
-            c = conn.cursor()
-            c.execute('SELECT name, email, is_active FROM users WHERE id = ?', (user_id,)) # Incluindo is_active para verificação
-            user_to_approve = c.fetchone() # Renomeado para clareza
-
-            if user_to_approve:
-                if user_to_approve['is_active'] == 1:
-                    flash(f"Usuário {user_to_approve['name']} já está ativo.", 'info')
-                    log_action(admin_user_id, 'Tentativa de aprovação de usuário já ativo', f'ID: {user_id}, Nome: {user_to_approve["name"]}, Email: {user_to_approve["email"]}')
+        nome = None
+        email = None
+        with session_scope() as s:
+            user = s.query(User).filter(User.id == user_id).first()
+            if user:
+                if user.is_active == 1:
+                    flash(f"Usuário {user.name} já está ativo.", 'info')
+                    log_action(admin_user_id, 'Tentativa de aprovação de usuário já ativo', f'ID: {user_id}, Nome: {user.name}, Email: {user.email}')
                     return redirect(url_for('admins.usuarios_ativos'))
 
-                c.execute('UPDATE users SET is_active = 1 WHERE id = ?', (user_id,))
-                conn.commit()
-                send_activation_email(user_to_approve['email'], user_to_approve['name'])
-                flash(f'Usuário {user_to_approve["name"]} ativado com sucesso!', 'success')
-                log_action(admin_user_id, 'Usuário Aprovado', f'ID: {user_id}, Nome: {user_to_approve["name"]}, Email: {user_to_approve["email"]}')
+                user.is_active = 1
+                nome, email = user.name, user.email
             else:
                 flash('Usuário não encontrado!', 'error')
                 log_action(admin_user_id, 'Tentativa de aprovação de usuário inexistente', f'ID do usuário tentado: {user_id}')
+
+        # fora do with: a mudança ja foi commitada antes de notificar por e-mail
+        if nome is not None:
+            send_activation_email(email, nome)
+            flash(f'Usuário {nome} ativado com sucesso!', 'success')
+            log_action(admin_user_id, 'Usuário Aprovado', f'ID: {user_id}, Nome: {nome}, Email: {email}')
 
     except Exception as e:
         flash(f'Ocorreu um erro ao aprovar o usuário: {e}', 'danger')
@@ -137,24 +135,18 @@ def inativar_usuario(user_id):
         log_action(admin_user_id, 'Tentativa de acesso não autorizado', f'Rota: inativar_usuario para ID {user_id}')
         return redirect(url_for('users.dashboard'))
 
-    user_to_inactivate = None
     try:
-        with get_db_connection() as conn:
-            c = conn.cursor()
-            c.execute('SELECT name, email, is_active FROM users WHERE id = ?', (user_id,))
-            user_to_inactivate = c.fetchone()
-
-            if user_to_inactivate:
-                if user_to_inactivate['is_active'] == 2:
-                    flash(f"Usuário {user_to_inactivate['name']} já está inativado.", 'info')
-                    log_action(admin_user_id, 'Tentativa de inativar usuário já inativado', f'ID: {user_id}, Nome: {user_to_inactivate["name"]}, Email: {user_to_inactivate["email"]}')
+        with session_scope() as s:
+            user = s.query(User).filter(User.id == user_id).first()
+            if user:
+                if user.is_active == 2:
+                    flash(f"Usuário {user.name} já está inativado.", 'info')
+                    log_action(admin_user_id, 'Tentativa de inativar usuário já inativado', f'ID: {user_id}, Nome: {user.name}, Email: {user.email}')
                     return redirect(url_for('admins.usuarios_desativados'))
-                
-                c.execute('UPDATE users SET is_active = 2 WHERE id = ?', (user_id,))
-                conn.commit()
-                flash(f'Usuário {user_to_inactivate["name"]} desativado com sucesso!', 'warning')
-                
-                log_action(admin_user_id, 'Usuário Desativado', f'ID: {user_id}, Nome: {user_to_inactivate["name"]}, Email: {user_to_inactivate["email"]}')
+
+                user.is_active = 2
+                flash(f'Usuário {user.name} desativado com sucesso!', 'warning')
+                log_action(admin_user_id, 'Usuário Desativado', f'ID: {user_id}, Nome: {user.name}, Email: {user.email}')
             else:
                 flash('Usuário não encontrado!', 'error')
                 log_action(admin_user_id, 'Tentativa de inativação de usuário inexistente', f'ID do usuário tentado: {user_id}')
@@ -175,49 +167,50 @@ def excluir_usuario(user_id):
         log_action(admin_user_id, 'Tentativa de acesso não autorizado', f'Rota: excluir_usuario para ID {user_id}')
         return redirect(url_for('user.dashboard'))
 
-    user_to_delete = None
     try:
-        with get_db_connection() as conn:
-            c = conn.cursor()
-
-            c.execute('SELECT name, email, is_active FROM users WHERE id = ?', (user_id,))
-            user_to_delete = c.fetchone()
-
-            if user_to_delete:
+        found = False
+        deleted = 0
+        user_name_del = None
+        user_email_del = None
+        with session_scope() as s:
+            user = s.query(User).filter(User.id == user_id).first()
+            if user:
+                found = True
                 if admin_user_id == user_id:
                     flash('Você não pode excluir sua própria conta.', 'danger')
-                    log_action(admin_user_id, 'Tentativa de auto-exclusão negada', f'ID: {user_id}, Nome: {user_to_delete["name"]}')
-                    return redirect(url_for('admins.usuarios_ativos')) # ou onde for mais apropriado
+                    log_action(admin_user_id, 'Tentativa de auto-exclusão negada', f'ID: {user_id}, Nome: {user.name}')
+                    return redirect(url_for('admins.usuarios_ativos'))  # ou onde for mais apropriado
 
-                c.execute('DELETE FROM uploads WHERE user_id = ?', (user_id,))
-                c.execute('DELETE FROM logs WHERE user_id = ?', (user_id,))
-                
-                c.execute('DELETE FROM users WHERE id = ?', (user_id,))
-                conn.commit()
+                user_name_del = user.name
+                user_email_del = user.email
 
-                if c.rowcount > 0:
-                    flash('Usuário excluído com sucesso!', 'success')
-                    log_action(admin_user_id, 'Usuário Excluído', f'ID: {user_id}, Nome: {user_to_delete["name"]}, Email: {user_to_delete["email"]}')
-
-                    user_folder_name = user_to_delete['name']
-                    input_user_dir = os.path.join(ALPHAFOLD_INPUT_BASE, user_folder_name).replace("\\", "/")
-                    output_user_dir = os.path.join(ALPHAFOLD_OUTPUT_BASE, user_folder_name).replace("\\", "/")
-                    
-                    if os.path.exists(input_user_dir):
-                        shutil.rmtree(input_user_dir)
-                        log_action(admin_user_id, 'Arquivos de Input do Usuário Excluídos', f'Caminho: {input_user_dir}')
-                    if os.path.exists(output_user_dir):
-                        shutil.rmtree(output_user_dir)
-                        log_action(admin_user_id, 'Arquivos de Output do Usuário Excluídos', f'Caminho: {output_user_dir}')
-
-                else:
-                    flash('Usuário não encontrado para exclusão.', 'warning')
-                    log_action(admin_user_id, 'Tentativa de exclusão de usuário inexistente', f'ID do usuário tentado: {user_id}')
+                s.query(Upload).filter(Upload.user_id == user_id).delete(synchronize_session=False)
+                s.query(Log).filter(Log.user_id == user_id).delete(synchronize_session=False)
+                deleted = s.query(User).filter(User.id == user_id).delete(synchronize_session=False)
             else:
                 flash('Usuário não encontrado para exclusão.', 'warning')
                 log_action(admin_user_id, 'Tentativa de exclusão de usuário inexistente (pré-verificação)', f'ID do usuário tentado: {user_id}')
 
-    except Exception as e: # Captura sqlite3.IntegrityError e outros erros
+        if found and deleted > 0:
+            flash('Usuário excluído com sucesso!', 'success')
+            log_action(admin_user_id, 'Usuário Excluído', f'ID: {user_id}, Nome: {user_name_del}, Email: {user_email_del}')
+
+            user_folder_name = user_name_del
+            input_user_dir = os.path.join(get_setting("ALPHAFOLD_INPUT_BASE"), user_folder_name).replace("\\", "/")
+            output_user_dir = os.path.join(get_setting("ALPHAFOLD_OUTPUT_BASE"), user_folder_name).replace("\\", "/")
+
+            if os.path.exists(input_user_dir):
+                shutil.rmtree(input_user_dir)
+                log_action(admin_user_id, 'Arquivos de Input do Usuário Excluídos', f'Caminho: {input_user_dir}')
+            if os.path.exists(output_user_dir):
+                shutil.rmtree(output_user_dir)
+                log_action(admin_user_id, 'Arquivos de Output do Usuário Excluídos', f'Caminho: {output_user_dir}')
+
+        elif found and deleted == 0:
+            flash('Usuário não encontrado para exclusão.', 'warning')
+            log_action(admin_user_id, 'Tentativa de exclusão de usuário inexistente', f'ID do usuário tentado: {user_id}')
+
+    except Exception as e:  # Captura erros de integridade e outros
         flash(f'Ocorreu um erro ao excluir o usuário: {e}', 'danger')
         log_action(admin_user_id, 'Erro ao excluir usuário', f'ID do usuário: {user_id}. Erro: {e}')
 
@@ -233,27 +226,21 @@ def toggle_admin(user_id):
         log_action(admin_user_id, 'Tentativa de acesso não autorizado', f'Rota: toggle_admin para ID {user_id}')
         return redirect(url_for('users.dashboard'))
 
-    user_to_toggle = None
     try:
-        with get_db_connection() as conn:
-            c = conn.cursor()
-            
-            c.execute('SELECT id, name, email, is_admin FROM users WHERE id = ?', (user_id,))
-            user_to_toggle = c.fetchone()
-
-            if user_to_toggle:
-                current_status = user_to_toggle['is_admin']
+        with session_scope() as s:
+            user = s.query(User).filter(User.id == user_id).first()
+            if user:
+                current_status = user.is_admin
                 new_status = 0 if current_status == 1 else 1
-                
-                c.execute('UPDATE users SET is_admin = ? WHERE id = ?', (new_status, user_id))
-                conn.commit()
+
+                user.is_admin = new_status
 
                 if new_status == 1:
-                    flash(f'Usuário {user_to_toggle["name"]} agora é um administrador.', 'success')
-                    log_action(admin_user_id, 'Privilégios de Administrador Concedidos', f'ID: {user_id}, Nome: {user_to_toggle["name"]}, Email: {user_to_toggle["email"]}')
+                    flash(f'Usuário {user.name} agora é um administrador.', 'success')
+                    log_action(admin_user_id, 'Privilégios de Administrador Concedidos', f'ID: {user_id}, Nome: {user.name}, Email: {user.email}')
                 else:
-                    flash(f'Privilégios de administrador de {user_to_toggle["name"]} removidos.', 'info')
-                    log_action(admin_user_id, 'Privilégios de Administrador Removidos', f'ID: {user_id}, Nome: {user_to_toggle["name"]}, Email: {user_to_toggle["email"]}')
+                    flash(f'Privilégios de administrador de {user.name} removidos.', 'info')
+                    log_action(admin_user_id, 'Privilégios de Administrador Removidos', f'ID: {user_id}, Nome: {user.name}, Email: {user.email}')
             else:
                 flash('Usuário não encontrado.', 'danger')
                 log_action(admin_user_id, 'Tentativa de toggle admin em usuário inexistente', f'ID do usuário tentado: {user_id}')

@@ -8,7 +8,12 @@ from itsdangerous import URLSafeTimedSerializer
 from dotenv import load_dotenv
 from datetime import datetime
 
-load_dotenv()
+try:
+    load_dotenv()
+except OSError:
+    # .env pode nao ser legivel pelo usuario do container; as variaveis ja
+    # chegam pelo env_file do docker-compose. Seguimos com os.getenv.
+    pass
 
 # -------------------------------------------------------------
 # 🔍 Verificação de variáveis obrigatórias do .env

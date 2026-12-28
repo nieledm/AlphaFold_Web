@@ -12,12 +12,7 @@ import shlex
 import posixpath
 
 from conections import get_ssh_connection
-from config import (
-    ALPHAFOLD_INPUT_BASE,
-    ALPHAFOLD_OUTPUT_BASE,
-    ALPHAFOLD_PARAMS,
-    ALPHAFOLD_DB,
-)
+from apps.configuration.settings_store import get_setting
 from .validation import safe_component, sanitize_username, validate_resources
 
 
@@ -32,14 +27,14 @@ def _exec(ssh, command):
 
 def _docker_command(user_clean, base_name, safe_filename):
     """Monta o `docker run` do AlphaFold3 com os caminhos de host citados."""
-    input_dir = posixpath.join(ALPHAFOLD_INPUT_BASE, user_clean)
-    output_user = posixpath.join(ALPHAFOLD_OUTPUT_BASE, user_clean)
+    input_dir = posixpath.join(get_setting("ALPHAFOLD_INPUT_BASE"), user_clean)
+    output_user = posixpath.join(get_setting("ALPHAFOLD_OUTPUT_BASE"), user_clean)
     return " ".join([
         "docker run --rm",
         "--volume {}:/root/af_input".format(shlex.quote(input_dir)),
         "--volume {}:/root/af_output".format(shlex.quote(output_user)),
-        "--volume {}:/root/models".format(shlex.quote(ALPHAFOLD_PARAMS)),
-        "--volume {}:/root/public_databases".format(shlex.quote(ALPHAFOLD_DB)),
+        "--volume {}:/root/models".format(shlex.quote(get_setting("ALPHAFOLD_PARAMS"))),
+        "--volume {}:/root/public_databases".format(shlex.quote(get_setting("ALPHAFOLD_DB"))),
         "--gpus all alphafold3",
         "python run_alphafold.py",
         # base_name e safe_filename ja validados por safe_component (sem metacaracteres).
@@ -91,7 +86,7 @@ def submit_slurm_job(user, filename, base_name, gpu=1, cpus=8, mem="32G", time="
     job_uid = uuid.uuid4().hex[:8]
     job_name = "af_{}_{}".format(base_name, job_uid)
 
-    output_user = posixpath.join(ALPHAFOLD_OUTPUT_BASE, user_clean)
+    output_user = posixpath.join(get_setting("ALPHAFOLD_OUTPUT_BASE"), user_clean)
     sbatch_dir = posixpath.join(output_user, "_slurm")
 
     docker_cmd = _docker_command(user_clean, base_name, safe_filename)

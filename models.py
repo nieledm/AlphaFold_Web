@@ -10,7 +10,30 @@ from sqlalchemy import Column, Integer, String, Text, ForeignKey
 from db import Base
 
 
-class User(Base):
+class _RowCompat:
+    """Shim TRANSICIONAL: deixa uma instancia do model ser usada como o antigo
+    sqlite3.Row/_Row da ponte, ou seja acesso por ATRIBUTO (obj.email) E por
+    CHAVE (obj['email']). Permite migrar as *chamadas* de SQL para ORM sem ter
+    que reescrever, de uma vez, todos os consumidores que fazem row['coluna'].
+    Pode ser removido quando os consumidores usarem so atributos.
+    """
+
+    def __getitem__(self, key):
+        if isinstance(key, int):
+            return getattr(self, self.__table__.columns.keys()[key])
+        return getattr(self, key)
+
+    def get(self, key, default=None):
+        return getattr(self, key, default)
+
+    def keys(self):
+        return list(self.__table__.columns.keys())
+
+    def __iter__(self):
+        return (getattr(self, c) for c in self.__table__.columns.keys())
+
+
+class User(_RowCompat, Base):
     __tablename__ = "users"
 
     id = Column(Integer, primary_key=True, autoincrement=True)
@@ -30,7 +53,7 @@ class User(Base):
         }
 
 
-class Upload(Base):
+class Upload(_RowCompat, Base):
     __tablename__ = "uploads"
 
     id = Column(Integer, primary_key=True, autoincrement=True)
@@ -63,7 +86,7 @@ class Upload(Base):
         }
 
 
-class Log(Base):
+class Log(_RowCompat, Base):
     __tablename__ = "logs"
 
     id = Column(Integer, primary_key=True, autoincrement=True)
@@ -73,7 +96,7 @@ class Log(Base):
     details = Column(Text)
 
 
-class Config(Base):
+class Config(_RowCompat, Base):
     __tablename__ = "config"
 
     key = Column(String(100), primary_key=True)

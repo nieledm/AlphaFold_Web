@@ -1,6 +1,8 @@
 from config import app, socketio
 from flask import request, g, jsonify
-from database import get_db_connection, init_db
+from database import init_db
+from db import session_scope
+from models import Upload
 from threading import Thread
 from config import app
 from datetime import datetime
@@ -74,10 +76,9 @@ def inject_user():
 @app.route('/check_status')
 def check_status():
     job_id = request.args.get('job_id')
-    conn = get_db_connection()
-    status = conn.execute('SELECT status FROM uploads WHERE base_name = ?', (job_id,)).fetchone()
-    conn.close()
-    return jsonify({'status': status[0] if status else 'DESCONHECIDO'})
+    with session_scope() as s:
+        row = s.query(Upload.status).filter(Upload.base_name == job_id).first()
+    return jsonify({'status': row[0] if row else 'DESCONHECIDO'})
 
 # ==============================================================
 # SOCKET.IO (para atualização em tempo real)

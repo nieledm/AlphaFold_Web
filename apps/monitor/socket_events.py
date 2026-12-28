@@ -8,7 +8,9 @@ from config import ALPHAFOLD_SSH_HOST, ALPHAFOLD_SSH_PORT, ALPHAFOLD_SSH_USER
 from flask import session
 from threading import Thread
 import time
-from database import get_db_connection
+from sqlalchemy import or_
+from db import session_scope
+from models import Upload, Log, User
 
 # Placeholder para socketio - será atribuído em app.py
 socketio = None
@@ -20,6 +22,48 @@ job_update_threads = {}
 stop_job_updates = {}
 log_update_threads = {}
 stop_log_updates = {}
+
+
+# =========================================================
+# HELPERS DE CONSULTA (ORM) — usados pelos handlers e threads
+# =========================================================
+
+def _fetch_user_uploads(user_id):
+    """Lista (dicts) dos uploads de um usuario, mais recentes primeiro."""
+    with session_scope() as s:
+        rows = (s.query(Upload.base_name, Upload.file_name, Upload.status, Upload.created_at)
+                  .filter(Upload.user_id == user_id)
+                  .order_by(Upload.created_at.desc()).all())
+        return [{'base_name': r[0], 'file_name': r[1], 'status': r[2], 'created_at': r[3]}
+                for r in rows]
+
+
+def _fetch_filtered_logs(search_query, user_name_filter, user_id_filter, start_date, end_date):
+    """Lista (dicts) de logs com os mesmos filtros da tela de logs (LIMIT 100)."""
+    with session_scope() as s:
+        q = (s.query(Log.id, Log.user_id, User.name.label('user_name'),
+                     Log.action, Log.timestamp, Log.details)
+               .outerjoin(User, Log.user_id == User.id))
+
+        if search_query:
+            like = f'%{search_query}%'
+            q = q.filter(or_(Log.action.like(like), Log.details.like(like)))
+        if user_name_filter:
+            q = q.filter(User.name.like(f'%{user_name_filter}%'))
+        if user_id_filter:
+            try:
+                q = q.filter(Log.user_id == int(user_id_filter))
+            except ValueError:
+                pass
+        if start_date:
+            q = q.filter(Log.timestamp >= start_date + " 00:00:00")
+        if end_date:
+            q = q.filter(Log.timestamp <= end_date + " 23:59:59")
+
+        q = q.order_by(Log.timestamp.desc(), Log.id.desc()).limit(100)
+        return [{'id': r.id, 'user_id': r.user_id, 'user_name': r.user_name or 'N/A',
+                 'action': r.action, 'timestamp': r.timestamp, 'details': r.details or 'N/A'}
+                for r in q.all()]
 
 
 # =========================================================
@@ -143,24 +187,8 @@ def handle_user_jobs_update():
             return
         
         # Busca os jobs do usuário
-        conn = get_db_connection()
-        uploads = conn.execute(
-            'SELECT base_name, file_name, status, created_at FROM uploads WHERE user_id = ? ORDER BY created_at DESC',
-            (user_id,)
-        ).fetchall()
-        conn.close()
-        
-        # Converte para lista de dicts
-        uploads_list = [
-            {
-                'base_name': u[0],
-                'file_name': u[1],
-                'status': u[2],
-                'created_at': u[3]
-            }
-            for u in uploads
-        ]
-        
+        uploads_list = _fetch_user_uploads(user_id)
+
         emit('jobs_update', {
             'uploads': uploads_list,
             'timestamp': time.time()
@@ -197,24 +225,8 @@ def handle_start_jobs_live_updates():
         # Envia atualizações a cada 3 segundos
         while not stop_job_updates.get(session_id, False):
             try:
-                conn = get_db_connection()
-                uploads = conn.execute(
-                    'SELECT base_name, file_name, status, created_at FROM uploads WHERE user_id = ? ORDER BY created_at DESC',
-                    (user_id,)
-                ).fetchall()
-                conn.close()
-                
-                # Converte para lista de dicts
-                uploads_list = [
-                    {
-                        'base_name': u[0],
-                        'file_name': u[1],
-                        'status': u[2],
-                        'created_at': u[3]
-                    }
-                    for u in uploads
-                ]
-                
+                uploads_list = _fetch_user_uploads(user_id)
+
                 # Emite para o cliente específico
                 with current_app.app_context():
                     socketio.emit('jobs_update', {
@@ -265,62 +277,9 @@ def handle_logs_update_request():
         start_date = session.get('logs_start_date', '')
         end_date = session.get('logs_end_date', '')
         
-        conn = get_db_connection()
-        
-        query = """
-            SELECT 
-                l.id, 
-                l.user_id, 
-                u.name AS user_name,
-                l.action, 
-                l.timestamp, 
-                l.details 
-            FROM logs l
-            LEFT JOIN users u ON l.user_id = u.id
-            WHERE 1=1
-        """
-        params = []
+        logs_list = _fetch_filtered_logs(search_query, user_name_filter,
+                                         user_id_filter, start_date, end_date)
 
-        if search_query:
-            query += " AND (action LIKE ? OR details LIKE ?)"
-            params.extend([f'%{search_query}%', f'%{search_query}%'])
-        
-        if user_name_filter:
-            query += " AND u.name LIKE ?"
-            params.append(f'%{user_name_filter}%')
-        
-        if user_id_filter:
-            try:
-                query += " AND user_id = ?"
-                params.append(int(user_id_filter))
-            except ValueError:
-                pass
-
-        if start_date:
-            query += " AND timestamp >= ?"
-            params.append(start_date + " 00:00:00")
-
-        if end_date:
-            query += " AND timestamp <= ?"
-            params.append(end_date + " 23:59:59")
-
-        query += " ORDER BY timestamp DESC, l.id DESC LIMIT 100"
-        logs_data = conn.execute(query, params).fetchall()
-        conn.close()
-        
-        # Converte para lista de dicts
-        logs_list = [
-            {
-                'id': log[0],
-                'user_id': log[1],
-                'user_name': log[2] or 'N/A',
-                'action': log[3],
-                'timestamp': log[4],
-                'details': log[5] or 'N/A'
-            }
-            for log in logs_data
-        ]
-        
         emit('logs_update', {
             'logs': logs_list,
             'count': len(logs_list),
@@ -373,62 +332,9 @@ def handle_start_logs_live_updates(data=None):
                 start_date = session.get('logs_start_date', '')
                 end_date = session.get('logs_end_date', '')
                 
-                conn = get_db_connection()
-                
-                query = """
-                    SELECT 
-                        l.id, 
-                        l.user_id, 
-                        u.name AS user_name,
-                        l.action, 
-                        l.timestamp, 
-                        l.details 
-                    FROM logs l
-                    LEFT JOIN users u ON l.user_id = u.id
-                    WHERE 1=1
-                """
-                params = []
+                logs_list = _fetch_filtered_logs(search_query, user_name_filter,
+                                                 user_id_filter, start_date, end_date)
 
-                if search_query:
-                    query += " AND (action LIKE ? OR details LIKE ?)"
-                    params.extend([f'%{search_query}%', f'%{search_query}%'])
-                
-                if user_name_filter:
-                    query += " AND u.name LIKE ?"
-                    params.append(f'%{user_name_filter}%')
-                
-                if user_id_filter:
-                    try:
-                        query += " AND user_id = ?"
-                        params.append(int(user_id_filter))
-                    except ValueError:
-                        pass
-
-                if start_date:
-                    query += " AND timestamp >= ?"
-                    params.append(start_date + " 00:00:00")
-
-                if end_date:
-                    query += " AND timestamp <= ?"
-                    params.append(end_date + " 23:59:59")
-
-                query += " ORDER BY timestamp DESC, l.id DESC LIMIT 100"
-                logs_data = conn.execute(query, params).fetchall()
-                conn.close()
-                
-                # Converte para lista de dicts
-                logs_list = [
-                    {
-                        'id': log[0],
-                        'user_id': log[1],
-                        'user_name': log[2] or 'N/A',
-                        'action': log[3],
-                        'timestamp': log[4],
-                        'details': log[5] or 'N/A'
-                    }
-                    for log in logs_data
-                ]
-                
                 # Emite para o cliente específico
                 with current_app.app_context():
                     socketio.emit('logs_update', {

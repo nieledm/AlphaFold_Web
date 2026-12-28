@@ -14,6 +14,9 @@ services:
     volumes:
       - ./:/app
       - /home/alphaFoldWeb/.ssh/id_ed25519:/home/alphaFoldWeb/.ssh/id_ed25519:ro
+    extra_hosts:
+      # Permite o container alcancar servicos rodando no HOST (ex.: MySQL fora do docker)
+      - "host.docker.internal:host-gateway"
     networks:
       - default
       - rede_seguranca

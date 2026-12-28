@@ -2,11 +2,13 @@ from flask import url_for
 from email.mime.text import MIMEText
 from email.mime.multipart import MIMEMultipart
 from smtplib import SMTP_SSL
-from database import get_db_connection
 
+from db import session_scope
+from models import User
 from apps.logs.utils import log_action
+from apps.configuration.settings_store import get_setting
 
-from config import EMAIL_SENDER, EMAIL_PASSWORD, BASE_URL
+from config import EMAIL_PASSWORD  # segredo: so do .env
 
 from flask import Blueprint
 emails_bp = Blueprint('emails', __name__, template_folder='../../templates')
@@ -16,16 +18,17 @@ emails_bp = Blueprint('emails', __name__, template_folder='../../templates')
 # ==============================================================
 def send_email(to_email, subject, html_content):
     """Função genérica para enviar e-mails"""
+    email_sender = get_setting("EMAIL_SENDER")
     msg = MIMEMultipart("alternative")
     msg["Subject"] = subject
-    msg["From"] = EMAIL_SENDER
+    msg["From"] = email_sender
     msg["To"] = to_email
     msg.attach(MIMEText(html_content, "html"))
-    
+
     try:
         with SMTP_SSL("smtp.gmail.com", 465) as server:
-            server.login(EMAIL_SENDER, EMAIL_PASSWORD)
-            server.sendmail(EMAIL_SENDER, to_email, msg.as_string())
+            server.login(email_sender, EMAIL_PASSWORD)
+            server.sendmail(email_sender, to_email, msg.as_string())
             log_action('', 'Envio de email', 'Sucesso no envio')
 
         return True
@@ -50,11 +53,9 @@ def send_verification_email(name, email, token):
 
 def send_admin_notification(name, email):
     """Notifica administradores sobre novo usuário pendente"""
-    with get_db_connection() as conn:
-        c = conn.cursor()
-        c.execute('SELECT email FROM users WHERE is_admin = 1')
-        admins = c.fetchall()
-    
+    with session_scope() as s:
+        admins = s.query(User.email).filter(User.is_admin == 1).all()
+
     html = f"""
     <html>
         <body>
@@ -65,8 +66,8 @@ def send_admin_notification(name, email):
     </html>
     """
     
-    for admin in admins:
-        send_email(admin[0], "Novo usuário aguardando aprovação no AlphaFold", html)
+    for (admin_email,) in admins:
+        send_email(admin_email, "Novo usuário aguardando aprovação no AlphaFold", html)
 
 def send_activation_email(user_email, user_name):
     """Envia e-mail de confirmação de ativação da conta"""
@@ -85,7 +86,7 @@ def send_processing_complete_email(user_name, user_email, base_name, user_id):
     """Envia e-mail ao usuário informando que o processamento foi concluído"""
     try:
         # Monta URL manualmente
-        download_url = f"{BASE_URL}/download/{base_name}"
+        download_url = f"{get_setting('BASE_URL')}/download/{base_name}"
     except Exception as e:
         print(f"[ERRO] Falha ao gerar link de download: {e}")
         download_url = "[Erro ao gerar link]"

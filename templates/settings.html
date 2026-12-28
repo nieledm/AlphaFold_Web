@@ -8,23 +8,27 @@
 <div class="settings-container">
     <div class="title-container">
         <h3 class="page-title">
-            <span class="title-highlight">Configurações do Sistema (.env)</span>
+            <span class="title-highlight">Configurações do Sistema</span>
         </h3>
     </div>
 
-    <!-- Card de Variáveis do Sistema -->
     <div class="card settings-card">
         <div class="card-header">
             <h5 class="card-title">
-                <i class="fas fa-cogs me-2"></i>Variáveis do Sistema
+                <i class="fas fa-cogs me-2"></i>Parâmetros operacionais
             </h5>
-            <span class="badge bg-primary">{{ env_vars|length }} variáveis</span>
+            <span class="badge bg-primary">{{ settings_list|length }} itens</span>
         </div>
         <div class="card-body">
             <div class="alert alert-info">
                 <i class="fas fa-info-circle me-2"></i>
-                Estas são as variáveis de ambiente configuradas no sistema. 
-                Passe o mouse sobre <i class="fas fa-question-circle text-primary"></i> para ver informações sobre cada variável.
+                Estes valores são salvos no <strong>banco de dados</strong> e usados em tempo de execução.
+                A coluna <strong>origem</strong> mostra se o valor vem do banco ou do arquivo <code>.env</code> (padrão).
+            </div>
+            <div class="alert alert-warning">
+                <i class="fas fa-lock me-2"></i>
+                Segredos (chave secreta, senha de e-mail, credenciais do banco e chaves SSH)
+                <strong>não</strong> são editáveis aqui — permanecem apenas no <code>.env</code>.
             </div>
 
             <form method="POST" class="env-form">
@@ -32,60 +36,52 @@
                     <table class="table table-hover env-table">
                         <thead>
                             <tr>
-                                <th width="30%">Chave</th>
-                                <th width="60%">Valor</th>
-                                <th width="10%" class="text-center">Ajuda</th>
+                                <th width="28%">Configuração</th>
+                                <th width="52%">Valor</th>
+                                <th width="12%" class="text-center">Origem</th>
+                                <th width="8%" class="text-center">Ajuda</th>
                             </tr>
                         </thead>
                         <tbody>
-                            {% for key, value in env_vars.items() %}
+                            {% for key, spec, value, origem in settings_list %}
                             <tr>
                                 <td>
                                     <div class="env-key-container">
-                                        <label for="env_{{ key }}" class="env-key-label">
-                                            <span class="env-key">{{ key }}</span>
+                                        <label for="set_{{ key }}" class="env-key-label">
+                                            <span class="env-key">{{ spec.label }}</span>
                                         </label>
-                                        {% if 'PASSWORD' in key or 'SECRET' in key or 'KEY' in key %}
-                                        <i class="fas fa-lock text-warning ms-2"></i>
-                                        {% else %}
-                                        <i class="fas fa-text-height text-info ms-2"></i>
-                                        {% endif %}
-                                  </div>
+                                        <div><small class="text-muted">{{ key }}</small></div>
+                                    </div>
                                 </td>
                                 <td>
-                                    {% if 'PASSWORD' in key or 'SECRET' in key or 'KEY' in key %}
-                                    <div class="password-field">
-                                        <input type="password" 
-                                               class="form-control password-input"
-                                               id="env_{{ key }}" 
-                                               name="{{ key }}" 
-                                               value="{{ value if value else '' }}"
-                                               placeholder="••••••••">
-                                        <button type="button" class="btn btn-sm btn-toggle-password">
-                                            <i class="fas fa-eye"></i>
-                                        </button>
-                                    </div>
-                                    {% else %}
-                                    <input type="text" 
+                                    <input type="{{ spec.type }}"
                                            class="form-control"
-                                           id="env_{{ key }}" 
-                                           name="{{ key }}" 
+                                           id="set_{{ key }}"
+                                           name="{{ key }}"
                                            value="{{ value if value else '' }}"
                                            placeholder="Digite o valor...">
+                                </td>
+                                <td class="text-center">
+                                    {% if origem == 'banco' %}
+                                        <span class="badge bg-success">banco</span>
+                                    {% elif origem == 'arquivo .env' %}
+                                        <span class="badge bg-secondary">.env</span>
+                                    {% else %}
+                                        <span class="badge bg-warning text-dark">não definido</span>
                                     {% endif %}
                                 </td>
                                 <td class="text-center">
-                                  <span class="env-help" data-bs-toggle="tooltip" 
-                                        title="{{ get_env_description(key) }}">
-                                      <i class="fas fa-question-circle text-primary"></i> <!-- coluna ajuda -->
-                                  </span>
-                              </td>
+                                    <span class="env-help" data-bs-toggle="tooltip"
+                                          title="{{ spec.help }}">
+                                        <i class="fas fa-question-circle text-primary"></i>
+                                    </span>
+                                </td>
                             </tr>
                             {% else %}
                             <tr>
-                                <td colspan="3" class="text-center text-muted py-4">
+                                <td colspan="4" class="text-center text-muted py-4">
                                     <i class="fas fa-inbox fa-2x mb-3"></i>
-                                    <p>Nenhuma variável de ambiente configurada</p>
+                                    <p>Nenhuma configuração disponível</p>
                                 </td>
                             </tr>
                             {% endfor %}
@@ -95,59 +91,13 @@
 
                 <div class="form-actions mt-4">
                     <button type="submit" class="btn btn-save">
-                        <i class="fas fa-save me-2"></i>Salvar Todas as Alterações
+                        <i class="fas fa-save me-2"></i>Salvar Alterações
                     </button>
                     <button type="reset" class="btn btn-secondary">
-                        <i class="fas fa-undo me-2"></i>Reverter Alterações
+                        <i class="fas fa-undo me-2"></i>Reverter
                     </button>
                 </div>
             </form>
-        </div>
-    </div>
-
-    <!-- Card de Legenda -->
-    <div class="card settings-card">
-        <div class="card-header">
-            <h5 class="card-title">
-                <i class="fas fa-key me-2"></i>Legenda
-            </h5>
-        </div>
-        <div class="card-body">
-            <div class="row">
-                <div class="col-md-4">
-                    <div class="legend-item">
-                        <span class="legend-icon text-warning">
-                            <i class="fas fa-lock"></i>
-                        </span>
-                        <div class="legend-text">
-                            <strong>Variável Sensível</strong>
-                            <small class="text-muted">Senhas e chaves secretas</small>
-                        </div>
-                    </div>
-                </div>
-                <div class="col-md-4">
-                    <div class="legend-item">
-                        <span class="legend-icon text-primary">
-                            <i class="fas fa-question-circle"></i>
-                        </span>
-                        <div class="legend-text">
-                            <strong>Informações</strong>
-                            <small class="text-muted">Passe o mouse para ver detalhes</small>
-                        </div>
-                    </div>
-                </div>
-                <div class="col-md-4">
-                    <div class="legend-item">
-                        <span class="legend-icon text-info">
-                            <i class="fas fa-text-height"></i>
-                        </span>
-                        <div class="legend-text">
-                            <strong>Texto Normal</strong>
-                            <small class="text-muted">Valores comuns de configuração</small>
-                        </div>
-                    </div>
-                </div>
-            </div>
         </div>
     </div>
 </div>
@@ -156,54 +106,19 @@
 {% block scripts %}
 <script>
 document.addEventListener('DOMContentLoaded', function() {
-    // Inicializar tooltips do Bootstrap
     const tooltipTriggerList = [].slice.call(document.querySelectorAll('[data-bs-toggle="tooltip"]'));
-    const tooltipList = tooltipTriggerList.map(function (tooltipTriggerEl) {
-        return new bootstrap.Tooltip(tooltipTriggerEl);
-    });
+    tooltipTriggerList.map(function (el) { return new bootstrap.Tooltip(el); });
 
-    // Toggle para mostrar/esconder senhas
-    document.querySelectorAll('.btn-toggle-password').forEach(btn => {
-        btn.addEventListener('click', function() {
-            const passwordInput = this.closest('.password-field').querySelector('.password-input');
-            const icon = this.querySelector('i');
-            
-            if (passwordInput.type === 'password') {
-                passwordInput.type = 'text';
-                icon.classList.remove('fa-eye');
-                icon.classList.add('fa-eye-slash');
-                this.setAttribute('title', 'Ocultar senha');
-            } else {
-                passwordInput.type = 'password';
-                icon.classList.remove('fa-eye-slash');
-                icon.classList.add('fa-eye');
-                this.setAttribute('title', 'Mostrar senha');
-            }
-            
-            // Atualizar o tooltip
-            const tooltip = bootstrap.Tooltip.getInstance(this);
-            if (tooltip) {
-                tooltip.update();
+    const form = document.querySelector('.env-form');
+    if (form) {
+        form.addEventListener('submit', function() {
+            const saveBtn = this.querySelector('.btn-save');
+            if (saveBtn) {
+                saveBtn.innerHTML = '<i class="fas fa-spinner fa-spin me-2"></i>Salvando...';
+                saveBtn.disabled = true;
             }
         });
-    });
-
-    // Feedback ao salvar
-    const form = document.querySelector('.env-form');
-    form.addEventListener('submit', function(e) {
-        const saveBtn = this.querySelector('.btn-save');
-        const originalText = saveBtn.innerHTML;
-        
-        saveBtn.innerHTML = '<i class="fas fa-spinner fa-spin me-2"></i>Salvando...';
-        saveBtn.disabled = true;
-    });
-
-    // Adicionar tooltips aos botões de senha
-    document.querySelectorAll('.btn-toggle-password').forEach(btn => {
-        btn.setAttribute('data-bs-toggle', 'tooltip');
-        btn.setAttribute('title', 'Mostrar senha');
-        new bootstrap.Tooltip(btn);
-    });
+    }
 });
 </script>
 {% endblock %}
