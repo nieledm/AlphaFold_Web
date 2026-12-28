@@ -16,7 +16,7 @@ from starlette.middleware.sessions import SessionMiddleware
 
 from database import init_db
 from fastapi_app.core import install_exception_handlers
-from fastapi_app.routers import auth, users
+from fastapi_app.routers import auth, users, admin, logs, config
 
 SECRET_KEY = os.getenv("SECRET_KEY", "dev-insecure-change-me")
 
@@ -31,6 +31,9 @@ app.mount("/static", StaticFiles(directory=os.path.join(BASE_DIR, "static")), na
 install_exception_handlers(app)
 app.include_router(auth.router)
 app.include_router(users.router)
+app.include_router(admin.router)
+app.include_router(logs.router)
+app.include_router(config.router)
 
 
 @app.on_event("startup")
