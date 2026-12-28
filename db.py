@@ -5,13 +5,27 @@ Engine + Session para a aplicacao. Usa SQLAlchemy "puro" (sem Flask-SQLAlchemy)
 para ser portavel tambem ao futuro FastAPI (item E). scoped_session garante
 uma sessao por thread (o monitor roda em threads de background).
 """
+import os
 from contextlib import contextmanager
 
 from sqlalchemy import create_engine
 from sqlalchemy.engine import URL
 from sqlalchemy.orm import sessionmaker, scoped_session, declarative_base
 
-from config import MYSQL_HOST, MYSQL_PORT, MYSQL_USER, MYSQL_PASSWORD, MYSQL_DB
+# db.py e NEUTRO de framework (nao importa config.py / Flask / eventlet): le a
+# config do banco direto do ambiente. Assim serve tanto o Flask quanto o FastAPI.
+try:
+    from dotenv import load_dotenv
+    load_dotenv()
+except Exception:
+    # .env pode nao existir / nao ser legivel; as vars vem do env_file do compose.
+    pass
+
+MYSQL_HOST = os.getenv("MYSQL_HOST", "mysql")
+MYSQL_PORT = int(os.getenv("MYSQL_PORT", "3306"))
+MYSQL_USER = os.getenv("MYSQL_USER", "alphafold")
+MYSQL_PASSWORD = os.getenv("MYSQL_PASSWORD", "")
+MYSQL_DB = os.getenv("MYSQL_DB", "alphafold_web")
 
 DATABASE_URL = URL.create(
     "mysql+pymysql",

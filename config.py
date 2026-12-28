@@ -1,6 +1,7 @@
-import eventlet
-eventlet.monkey_patch()  # SEMPRE EM PRIMEIRO
-
+# NOTA: o eventlet.monkey_patch() saiu daqui (ficava acoplado a TODO import de
+# config). Agora vive no app.py (entrada Flask) e o worker eventlet do gunicorn
+# tambem faz o patch. Assim config.py pode ser importado pelo FastAPI (asyncio)
+# sem efeito colateral de eventlet.
 import os, sys
 from flask import Flask, request, g, jsonify
 from flask_socketio import SocketIO

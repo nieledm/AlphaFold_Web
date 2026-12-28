@@ -21,6 +21,27 @@ services:
       - default
       - rede_seguranca
 
+  # Item E: app FastAPI (uvicorn). Roda em paralelo ao Flask durante a migração.
+  fastapi:
+    container_name: AlphaFold_FastAPI
+    build: .
+    restart: unless-stopped
+    command: ["uvicorn", "main_fastapi:app", "--host", "0.0.0.0", "--port", "5056"]
+    ports:
+      - "5056:5056"
+    env_file:
+      - .env
+    environment:
+      - SCHEDULER_DISABLED=1
+    volumes:
+      - ./:/app
+      - /home/alphaFoldWeb/.ssh/id_ed25519:/home/alphaFoldWeb/.ssh/id_ed25519:ro
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    networks:
+      - default
+      - rede_seguranca
+
 networks:
   rede_seguranca:
     external: true

@@ -1,3 +1,8 @@
+# Flask + Flask-SocketIO usam eventlet: monkey_patch ANTES de qualquer import
+# pesado. (O worker eventlet do gunicorn tambem faz isso; aqui cobre `python app.py`.)
+import eventlet
+eventlet.monkey_patch()
+
 from config import app, socketio
 from flask import request, g, jsonify
 from database import init_db
