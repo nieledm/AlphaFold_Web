@@ -2,37 +2,58 @@ import os
 import paramiko
 from config import ALPHAFOLD_SSH_HOST, ALPHAFOLD_SSH_PORT, ALPHAFOLD_SSH_USER
 
-# def get_ssh_connection():
-#     ssh = paramiko.SSHClient()
-#     ssh.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+# Caminhos configuraveis (defaults = dentro do container).
+SSH_KEY_PATH = os.getenv("ALPHAFOLD_SSH_KEY", "/home/alphaFoldWeb/.ssh/id_ed25519")
+# Chave DEDICADA ao canal de controle/monitoramento (forced-command af_control).
+CONTROL_KEY_PATH = os.getenv("ALPHAFOLD_SSH_CONTROL_KEY", "/home/alphaFoldWeb/.ssh/id_ed25519_monitor")
+KNOWN_HOSTS_PATH = os.getenv("ALPHAFOLD_SSH_KNOWN_HOSTS", "/home/alphaFoldWeb/.ssh/known_hosts")
 
-#     ssh.connect(
-#         hostname=ALPHAFOLD_SSH_HOST,
-#         port=ALPHAFOLD_SSH_PORT,
-#         username=ALPHAFOLD_SSH_USER,
-#         allow_agent=True,
-#         look_for_keys=True
-#     )
-#     return ssh
+
+def _open(key_path):
+    """
+    Abre uma conexao SSH com o cluster usando a chave indicada e verificando
+    a identidade do host (sem AutoAddPolicy -> sem MITM). Falha fechado se
+    nao houver known_hosts.
+    """
+    if not os.path.exists(key_path):
+        raise FileNotFoundError("Chave SSH nao encontrada em: {}".format(key_path))
+
+    if not os.path.exists(KNOWN_HOSTS_PATH):
+        raise FileNotFoundError(
+            "known_hosts ausente em {p}.\n"
+            "Fixe a chave do host UMA vez (e confira o fingerprint antes de confiar):\n"
+            "  ssh-keyscan -p {port} -t ed25519 {host} > {p}".format(
+                p=KNOWN_HOSTS_PATH, port=ALPHAFOLD_SSH_PORT, host=ALPHAFOLD_SSH_HOST
+            )
+        )
+
+    key = paramiko.Ed25519Key.from_private_key_file(key_path)
+
+    ssh = paramiko.SSHClient()
+    ssh.load_host_keys(KNOWN_HOSTS_PATH)
+    ssh.set_missing_host_key_policy(paramiko.RejectPolicy())  # fail-closed
+
+    ssh.connect(
+        hostname=ALPHAFOLD_SSH_HOST,
+        port=ALPHAFOLD_SSH_PORT,
+        username=ALPHAFOLD_SSH_USER,
+        pkey=key,
+        allow_agent=False,
+        look_for_keys=False,
+        timeout=15,
+    )
+    return ssh
+
 
 def get_ssh_connection():
-    ssh = paramiko.SSHClient()
-    ssh.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+    """Conexao de SUBMISSAO (chave com acesso a sftp/sbatch)."""
+    return _open(SSH_KEY_PATH)
 
-    key_path = '/home/alphaFoldWeb/.ssh/id_ed25519'
-    
-    if os.path.exists(key_path):
-        k = paramiko.Ed25519Key.from_private_key_file(key_path)
-        
-        ssh.connect(
-            hostname=ALPHAFOLD_SSH_HOST,
-            port=ALPHAFOLD_SSH_PORT,
-            username=ALPHAFOLD_SSH_USER,
-            pkey=k,                 # <--- Passa a chave Ed25519 carregada
-            allow_agent=False,
-            look_for_keys=False
-        )
-    else:
-        raise FileNotFoundError(f"Chave Ed25519 nao encontrada dentro do container em: {key_path}")
-        
-    return ssh
+
+def get_control_connection():
+    """
+    Conexao de CONTROLE/MONITORAMENTO, presa ao forced-command af_control no
+    cluster. A chave so consegue rodar queue/status/cancel/priority -- nunca
+    shell. Use para o polling de 30s e para cancelar/priorizar.
+    """
+    return _open(CONTROL_KEY_PATH)

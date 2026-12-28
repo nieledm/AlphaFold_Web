@@ -1,28 +1,24 @@
-from flask_sqlalchemy import SQLAlchemy
-from flask_login import UserMixin
-from datetime import datetime
+"""
+Modelos ORM (SQLAlchemy puro) — item B.
+
+Reflete o schema REAL usado pelo codigo (inclui colunas que faltavam no
+CREATE TABLE do SQLite, como uploads.error_log). is_active e is_admin sao
+INTEGER (is_active e tri-estado: 0=pendente, 1=ativo, 2=inativado).
+"""
+from sqlalchemy import Column, Integer, String, Text, ForeignKey
+
+from db import Base
 
 
-db = SQLAlchemy()
-
-class User(db.Model, UserMixin):
+class User(Base):
     __tablename__ = "users"
 
-    id = db.Column(db.Integer, primary_key=True)
-    name = db.Column(db.String(150), nullable=False)
-    email = db.Column(db.String(150), unique=True, nullable=False)
-    password = db.Column(db.String(200), nullable=False)
-
-    # sqlite: INTEGER DEFAULT 0  -> Boolean no Python, mapeia 0/1
-    is_admin = db.Column(db.Boolean, default=False)
-    is_active = db.Column(db.Boolean, default=False)
-
-    # relationship
-    uploads = db.relationship("Upload", backref="user", lazy=True)
-    logs = db.relationship("Log", backref="user", lazy=True)
-
-    def __repr__(self):
-        return f"<User {self.id} {self.email}>"
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    name = Column(String(150), nullable=False)
+    email = Column(String(190), unique=True, nullable=False)  # 190 p/ indice utf8mb4
+    password = Column(String(255), nullable=False)
+    is_admin = Column(Integer, default=0)
+    is_active = Column(Integer, default=0)  # 0=pendente, 1=ativo, 2=inativado
 
     def to_dict(self):
         return {
@@ -33,27 +29,23 @@ class User(db.Model, UserMixin):
             "is_active": self.is_active,
         }
 
-class Upload(db.Model):
+
+class Upload(Base):
     __tablename__ = "uploads"
 
-    id = db.Column(db.Integer, primary_key=True)
-
-    # Foreign key
-    user_id = db.Column(db.Integer, db.ForeignKey("users.id"), nullable=False)
-
-    file_name = db.Column(db.String(255), nullable=False)
-    base_name = db.Column(db.String(255), nullable=False)
-
-    status = db.Column(db.String(50), nullable=False, default="PENDENTE")
-
-    created_at = db.Column(db.DateTime, default=datetime.utcnow)
-
-    priority = db.Column(db.Integer, default=0)
-
-    details = db.Column(db.Text)
-
-    def __repr__(self):
-        return f"<Upload {self.id} {self.base_name} Status={self.status}>"
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    user_id = Column(Integer, ForeignKey("users.id"), nullable=False, index=True)
+    file_name = Column(String(255), nullable=False)
+    base_name = Column(String(255), nullable=False, index=True)
+    status = Column(String(50), nullable=False, default="PENDENTE")
+    # created_at/updated_at ficam como texto (ISO) para espelhar os dados atuais;
+    # podem virar DateTime quando o ultimo modulo raw-SQL for migrado.
+    created_at = Column(String(40))
+    updated_at = Column(String(40))
+    priority = Column(Integer, default=0)
+    job_id = Column(String(20))
+    details = Column(Text)
+    error_log = Column(Text)  # FALTAVA no schema SQLite; essencial p/ o item C
 
     def to_dict(self):
         return {
@@ -62,22 +54,27 @@ class Upload(db.Model):
             "file_name": self.file_name,
             "base_name": self.base_name,
             "status": self.status,
-            "created_at": self.created_at.isoformat() if self.created_at else None,
+            "created_at": self.created_at,
+            "updated_at": self.updated_at,
             "priority": self.priority,
+            "job_id": self.job_id,
             "details": self.details,
+            "error_log": self.error_log,
         }
 
-class Config(db.Model):
+
+class Log(Base):
+    __tablename__ = "logs"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    user_id = Column(Integer, ForeignKey("users.id"), index=True)
+    action = Column(String(255), nullable=False)
+    timestamp = Column(String(40), nullable=False)
+    details = Column(Text)
+
+
+class Config(Base):
     __tablename__ = "config"
 
-    key = db.Column(db.String(100), primary_key=True)
-    value = db.Column(db.Text)
-
-    def __repr__(self):
-        return f"<Config {self.key}={self.value}>"
-
-    def to_dict(self):
-        return {
-            "key": self.key,
-            "value": self.value,
-        }
+    key = Column(String(100), primary_key=True)
+    value = Column(Text)

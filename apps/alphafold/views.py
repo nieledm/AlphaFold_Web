@@ -1,13 +1,14 @@
 from flask import render_template, redirect, url_for, flash, request, session, g, send_file
 from threading import Thread
 from datetime import datetime
-import os, io, json, pytz, tempfile, zipfile, paramiko, stat, shlex#, pwd, grp
+import os, io, json, pytz, tempfile, zipfile, paramiko, stat, shlex, posixpath  #, pwd, grp
 from database import get_db_connection
 from conections import get_ssh_connection
 
 from apps.logs.utils import log_action
 from apps.autentication.utils import admin_required, login_required
 from apps.slurm.job_submitter import submit_slurm_job
+from apps.slurm.validation import sanitize_username, make_job_names, validate_af_json, safe_component
 from config import ALPHAFOLD_INPUT_BASE, ALPHAFOLD_OUTPUT_BASE, ALPHAFOLD_PARAMS, ALPHAFOLD_DB, ALPHAFOLD_PREDICTION
 from apps.configuration.env_editor import remote_join
 
@@ -209,75 +210,64 @@ def upload_file():
         log_action(user_id, 'Erro de Upload', 'Nenhum arquivo JSON válido na requisição')
         return redirect(url_for('users.dashboard'))
 
-    base_name = filename.rsplit('.', 1)[0]
-
-    # --- INÍCIO DO BLOCO SEGURO ---
+    # --- VALIDACAO DE CONTEUDO (JSON do AlphaFold3) ---
     try:
-        # Correção da inicialização do SSH
+        if file is not None:
+            content_text = file.stream.read().decode('utf-8')
+        else:
+            content_text = json_data if isinstance(json_data, str) else json.dumps(json_data)
+        content_text = validate_af_json(content_text)   # valida estrutura e tamanho (<=2MB)
+    except (UnicodeDecodeError, ValueError) as e:
+        flash(f'JSON invalido ou nao permitido: {e}', 'danger')
+        log_action(user_id, 'Upload rejeitado (validacao)', str(e))
+        return redirect(url_for('users.dashboard'))
+
+    # Nunca confiamos no nome enviado: geramos identificadores seguros e unicos.
+    user_name_clean = sanitize_username(session['user_name'])
+    base_name, safe_filename = make_job_names(filename)
+
+    # --- INICIO DO BLOCO SEGURO ---
+    try:
         ssh = get_ssh_connection()
         if not ssh:
-            raise RuntimeError("Não foi possível estabelecer conexão SSH com o cluster.")
-            
+            raise RuntimeError("Nao foi possivel estabelecer conexao SSH com o cluster.")
+
         sftp = ssh.open_sftp()
 
-        user_name_clean = session['user_name'].replace(' ', '')
-        input_subdir = os.path.join(ALPHAFOLD_INPUT_BASE, user_name_clean).replace("\\", "/")
-        output_user_dir = os.path.join(ALPHAFOLD_OUTPUT_BASE, user_name_clean).replace("\\", "/")
-        output_subdir = os.path.join(output_user_dir, base_name).replace("\\", "/")
+        input_subdir = posixpath.join(ALPHAFOLD_INPUT_BASE, user_name_clean)
+        output_user_dir = posixpath.join(ALPHAFOLD_OUTPUT_BASE, user_name_clean)
+        output_subdir = posixpath.join(output_user_dir, base_name)
 
-        input_path_ssh = shlex.quote(input_subdir)
-        output_path_ssh = shlex.quote(output_user_dir)
-        output_subdir_ssh = shlex.quote(output_subdir)
-
-        mkdir_command = f"mkdir -p {input_path_ssh} {output_path_ssh} {output_subdir_ssh}"
-        stdin, stdout, stderr = ssh.exec_command(mkdir_command)
-        exit_status = stdout.channel.recv_exit_status()
-        if exit_status != 0:
-            error = stderr.read().decode()
-            raise RuntimeError(f"Erro criando diretórios no cluster: {error}")
-        
-        input_file_path = os.path.join(input_subdir, filename).replace("\\", "/")
-        
-        if file:  
-            sftp.putfo(file.stream, input_file_path)
-        else:     
-            # Garanta que o pacote json está importado no topo do arquivo (.py)
-            import json 
-            json_content = json_data if isinstance(json_data, str) else json.dumps(json_data, indent=2)
-            with sftp.file(input_file_path, 'w') as remote_file:
-                remote_file.write(json_content)
-
-        sftp.close()
-        
-
-        # Monta comando Docker do AlphaFold 3
-        command = (
-            f"docker run "
-            f"--volume {input_subdir}:/root/af_input "
-            f"--volume {output_user_dir}:/root/af_output "
-            f"--volume {ALPHAFOLD_PARAMS}:/root/models "
-            f"--volume {ALPHAFOLD_DB}:/root/public_databases "
-            f"--gpus all alphafold3 "
-            f"python run_alphafold.py "
-            f"--json_path=/root/af_input/{filename} "
-            f"--output_dir=/root/af_output/{base_name} "
+        mkdir_command = "mkdir -p {} {} {}".format(
+            shlex.quote(input_subdir),
+            shlex.quote(output_user_dir),
+            shlex.quote(output_subdir),
         )
-        
-        # Submete job via SLURM
-        job_id = submit_slurm_job(command, user_name_clean, base_name)
+        stdin, stdout, stderr = ssh.exec_command(mkdir_command)
+        if stdout.channel.recv_exit_status() != 0:
+            raise RuntimeError("Erro criando diretorios no cluster: " + stderr.read().decode())
+
+        # Grava o JSON ja validado, com nome de arquivo garantidamente seguro.
+        input_file_path = posixpath.join(input_subdir, safe_filename)
+        with sftp.file(input_file_path, 'w') as remote_file:
+            remote_file.write(content_text)
+        sftp.close()
+
+        # O comando Docker e montado de forma SEGURA dentro do submitter.
+        # O app nunca mais envia um "cmd" livre.
+        job_id = submit_slurm_job(user_name_clean, safe_filename, base_name)
 
         # Salva no banco de dados
         conn = get_db_connection()
         conn.execute(
-            '''INSERT INTO uploads 
-               (user_id, file_name, base_name, status, job_id, created_at) 
-               VALUES (?, ?, ?, ?, ?, ?)''',
-            (session['user_id'], filename, base_name, 'PENDENTE', job_id, now_str)
+            """INSERT INTO uploads
+               (user_id, file_name, base_name, status, job_id, created_at)
+               VALUES (?, ?, ?, ?, ?, ?)""",
+            (session['user_id'], safe_filename, base_name, 'PENDENTE', job_id, now_str)
         )
         conn.commit()
         conn.close()
-        
-        # Fecha a conexão após garantir que tudo do banco rodou
+
         ssh.close()
 
         flash("Arquivo enviado com sucesso para o cluster!", 'info')
@@ -306,12 +296,11 @@ def download_result(base_name):
         return redirect(url_for('aut.login'))
     
     try:
-        ssh = paramiko.SSHClient()
-        ssh.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+        base_name = safe_component(base_name, "base_name")
         ssh = get_ssh_connection()
 
         sftp = ssh.open_sftp()
-        remote_folder = f"{ALPHAFOLD_OUTPUT_BASE}/{user_name.replace(' ', '')}/{base_name}/{ALPHAFOLD_PREDICTION}"
+        remote_folder = f"{ALPHAFOLD_OUTPUT_BASE}/{sanitize_username(user_name)}/{base_name}/{ALPHAFOLD_PREDICTION}"
 
         try:
             remote_files = sftp.listdir(remote_folder)
@@ -375,12 +364,11 @@ def delete_result(base_name):
     user_name = session['user_name']
     
     try:
-        ssh = paramiko.SSHClient()
-        ssh.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+        base_name = safe_component(base_name, "base_name")
         ssh = get_ssh_connection()
         sftp = ssh.open_sftp()
         
-        user_dir = user_name.replace(' ', '')
+        user_dir = sanitize_username(user_name)
         target_dir = f"{ALPHAFOLD_OUTPUT_BASE}/{user_dir}/{base_name}"
 
         target_dir_ssh = shlex.quote(target_dir)

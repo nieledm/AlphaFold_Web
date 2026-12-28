@@ -9,6 +9,9 @@ from config import ALPHAFOLD_INPUT_BASE, ALPHAFOLD_OUTPUT_BASE, ALPHAFOLD_PARAMS
 from apps.logs.utils import log_action
 from apps.emails.utils import send_processing_complete_email
 from conections import get_ssh_connection
+from apps.slurm.control import af_queue, af_status, af_cancel, af_priority
+from apps.slurm.validation import safe_component, sanitize_username
+import posixpath
 import os
 import sys
 sys.path.append(os.path.dirname(os.path.abspath(__file__)))
@@ -29,9 +32,9 @@ os.environ['SCHEDULER_DISABLED'] = '1'
 # ==============================================================
 
 def get_system_status(host, port, user):
-    ssh = paramiko.SSHClient()
-    ssh.set_missing_host_key_policy(paramiko.AutoAddPolicy())
-    ssh.connect(host, port=port, username=user)
+    # host/port/user mantidos por compatibilidade; a conexao usa a chave
+    # fixa e verifica o host (sem AutoAddPolicy). Os comandos abaixo sao fixos.
+    ssh = get_ssh_connection()
 
     status = {}
 
@@ -235,110 +238,29 @@ def get_pending_jobs():
 # MONITOR SLURM
 # ==============================================================
 
-# def get_slurm_job_status(job_id):
-#     """Obtém status de um job no Slurm via SSH"""
-#     try:
-#         if not job_id or str(job_id).strip() == '':
-#             print(f"[WARNING] Job ID vazio ou inválido: {job_id}")
-#             return None
-            
-#         job_id_str = str(job_id).strip()
-#         print(f"[DEBUG] Obtendo status do job Slurm: {job_id_str}")
-        
-#         # Primeiro tenta com squeue (jobs ativos)
-#         cmd_squeue = f"squeue -j {job_id_str} -o %T --noheader"
-#         exit_code, out_squeue, err_squeue = run_remote_cmd(cmd_squeue)
-        
-#         print(f"[DEBUG] squeue cmd: {cmd_squeue}")
-#         print(f"[DEBUG] squeue exit: {exit_code}")
-#         print(f"[DEBUG] squeue output: '{out_squeue}'")
-#         print(f"[DEBUG] squeue error: '{err_squeue}'")
-        
-#         if exit_code == 0 and out_squeue and out_squeue.strip():
-#             status = out_squeue.strip()
-#             print(f"[DEBUG] Status do squeue: {status}")
-#             return status
-        
-#         # Se não encontrou no squeue, tenta com sacct (jobs históricos)
-#         cmd_sacct = f"sacct -j {job_id_str} -o State --noheader --parsable2"
-#         exit_code, out_sacct, err_sacct = run_remote_cmd(cmd_sacct)
-        
-#         print(f"[DEBUG] sacct cmd: {cmd_sacct}")
-#         print(f"[DEBUG] sacct exit: {exit_code}")
-#         print(f"[DEBUG] sacct output: '{out_sacct}'")
-#         print(f"[DEBUG] sacct error: '{err_sacct}'")
-        
-#         if exit_code == 0 and out_sacct and out_sacct.strip():
-#             states = [s.strip() for s in out_sacct.strip().split('\n') if s.strip()]
-#             if states:
-#                 # Pega o primeiro estado válido
-#                 for state in states:
-#                     if state and state != '':
-#                         status = state.split('+')[0]
-#                         print(f"[DEBUG] Status do sacct: {status}")
-#                         return status
-        
-#         print(f"[DEBUG] Nenhum status encontrado para job {job_id_str}")
-#         return None
-        
-#     except Exception as e:
-#         print(f"[ERROR] Erro ao obter status do job {job_id}: {e}")
-#         import traceback
-#         traceback.print_exc()
-#         return None
-
 def get_slurm_job_status(job_id):
-    """Obtém status de um job no Slurm via SSH"""
+    """Obtem status de um job no Slurm via canal blindado (af_control)."""
     try:
         if not job_id or str(job_id).strip() == '':
             return None
-            
-        job_id_str = str(job_id).strip()
-        
-        # Primeiro tenta com squeue (jobs ativos)
-        cmd_squeue = f"squeue -j {job_id_str} -o %T --noheader"
-        exit_code, out_squeue, err_squeue = run_remote_cmd(cmd_squeue)
-        
-        # Se o comando falhou com "Invalid job id", o job não existe mais
-        if "Invalid job id" in err_squeue:
-            return None  # Job não existe mais no Slurm
-        
-        if exit_code == 0 and out_squeue and out_squeue.strip():
-            return out_squeue.strip()
-        
-        # Se accounting estiver desabilitado, não tente sacct
-        if "accounting storage is disabled" in err_squeue:
+
+        code, out, err = af_status(job_id)
+        if code != 0:
             return None
-        
-        # Tenta com sacct (jobs históricos) apenas se não houver erro de accounting
-        cmd_sacct = f"sacct -j {job_id_str} -o State --noheader --parsable2"
-        exit_code, out_sacct, err_sacct = run_remote_cmd(cmd_sacct)
-        
-        if exit_code == 0 and out_sacct and out_sacct.strip():
-            states = [s.strip() for s in out_sacct.strip().split('\n') if s.strip()]
-            if states:
-                for state in states:
-                    if state and state != '':
-                        return state.split('+')[0]
-        
-        return None
-        
+
+        states = [s.strip() for s in out.strip().split('\n') if s.strip()]
+        if not states:
+            return None
+        return states[0].split('+')[0]
+
     except Exception as e:
         print(f"[ERROR] Erro ao obter status do job {job_id}: {e}")
         return None
 
 def get_slurm_queue():
-    """Obtém lista de jobs no Slurm via SSH"""
+    """Obtem lista de jobs no Slurm via canal blindado (af_control)."""
     try:
-        cmd = "squeue -o '%i|%u|%j|%T|%b|%C|%m|%L|%P' --noheader"
-        exit_code, out, err = run_remote_cmd(cmd) # <--- Usando SSH
-        
-        if exit_code == 0:
-            return parse_slurm_queue_output(out)
-        
-
-        print(f"Erro ao obter fila Slurm via SSH: {err}")
-        return []
+        return parse_slurm_queue_output(af_queue())
     except Exception as e:
         print(f"Erro ao obter fila Slurm: {e}")
         return []
@@ -654,7 +576,7 @@ def check_job_completed_on_server(base_name, user_id):
         cursor.execute("SELECT name FROM users WHERE id = ?", (user_id,))
         user = cursor.fetchone()
         if user:
-            user_name = user[0].replace(' ', '')
+            user_name = sanitize_username(user[0])
         conn.close()
         
         if not user_name:
@@ -680,31 +602,59 @@ def check_job_completed_on_server(base_name, user_id):
         return False
 
 def check_job_output(job_id, base_name, user_id, status):
-    """Verifica output do job terminado"""
+    """
+    Le os logs (.out/.err) do job no cluster e, em caso de erro, grava o
+    motivo em uploads.error_log para o usuario ver por que falhou.
+    Scripts/logs ficam em <output_do_usuario>/_slurm (nunca /tmp).
+    """
     try:
-        output_file = f"/tmp/slurm_scripts/af_{base_name}_*.out"
-        
-        # Procura arquivo de output
-        import glob
-        files = glob.glob(output_file)
-        
-        if files:
-            with open(files[0], 'r') as f:
-                output = f.read()
-            
-            # Verifica se houve erro no AlphaFold
-            if status == 'CONCLUIDO' and 'ERROR' in output.upper():
-                # Job terminou mas teve erro no AlphaFold
-                conn = get_db_connection()
-                conn.execute(
-                    "UPDATE uploads SET status = 'ERRO', error_log = ? WHERE base_name = ?",
-                    (output[-5000:], base_name)  # Salva últimos 5000 chars
-                )
-                conn.commit()
-                conn.close()
-                
-                log_action(user_id, 'Erro no AlphaFold', base_name)
-        
+        base_name = safe_component(base_name, "base_name")
+
+        conn = get_db_connection()
+        cursor = conn.cursor()
+        cursor.execute("SELECT name FROM users WHERE id = ?", (user_id,))
+        row = cursor.fetchone()
+        conn.close()
+        if not row:
+            return
+        user_name = sanitize_username(row[0])
+
+        sbatch_dir = posixpath.join(ALPHAFOLD_OUTPUT_BASE, user_name, "_slurm")
+        prefix = f"af_{base_name}_"
+
+        ssh = get_ssh_connection()
+        log_text = ""
+        try:
+            sftp = ssh.open_sftp()
+            try:
+                entries = sftp.listdir(sbatch_dir)
+            except IOError:
+                entries = []
+            wanted = sorted([e for e in entries
+                             if e.startswith(prefix) and (e.endswith(".err") or e.endswith(".out"))])
+            for fname in wanted:
+                try:
+                    with sftp.file(posixpath.join(sbatch_dir, fname)) as fh:
+                        log_text += f"\n===== {fname} =====\n" + fh.read().decode(errors="ignore")
+                except IOError:
+                    pass
+            sftp.close()
+        finally:
+            ssh.close()
+
+        looks_failed = (status == 'ERRO'
+                        or 'ERROR' in log_text.upper()
+                        or 'TRACEBACK' in log_text.upper())
+        if log_text and looks_failed:
+            conn = get_db_connection()
+            conn.execute(
+                "UPDATE uploads SET status = 'ERRO', error_log = ? WHERE base_name = ?",
+                (log_text[-8000:], base_name)
+            )
+            conn.commit()
+            conn.close()
+            log_action(user_id, 'Log de erro capturado', base_name)
+
     except Exception as e:
         print(f"Erro ao verificar output do job {job_id}: {e}")
 
@@ -743,83 +693,81 @@ def get_next_job():
     return None
 
 def update_job_priority(job_id, priority_change):
-    """Atualiza prioridade de um job"""
-    conn = get_db_connection()
-    
-    # Implementação simples: atualizar created_at para mudar ordem
+    """
+    Ajusta a prioridade de um job.
+    - Reordena a fila interna do app (jobs ainda nao iniciados), via created_at.
+    - Se o job ja tem id no Slurm, tenta ajustar a 'nice' via canal blindado
+      (depende de permissao no Slurm; falha nao e fatal).
+    """
     if priority_change == 'up':
-        # Aumenta prioridade (torna mais recente negativamente)
         new_date = (datetime.now() - timedelta(days=365)).isoformat()
+        nice = -100
     elif priority_change == 'down':
-        # Diminui prioridade (torna mais antigo)
         new_date = (datetime.now() + timedelta(days=365)).isoformat()
+        nice = 100
     else:
         return False
-    
-    conn.execute(
-        "UPDATE uploads SET created_at = ? WHERE id = ?",
-        (new_date, job_id)
-    )
+
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    cursor.execute("UPDATE uploads SET created_at = ? WHERE id = ?", (new_date, job_id))
+    cursor.execute("SELECT job_id FROM uploads WHERE id = ?", (job_id,))
+    row = cursor.fetchone()
     conn.commit()
     conn.close()
-    
+
+    slurm_job_id = row[0] if row else None
+    if slurm_job_id and str(slurm_job_id).strip().isdigit():
+        try:
+            ok, msg = af_priority(slurm_job_id, nice)
+            print(f"[PRIORITY] Slurm job {slurm_job_id} nice={nice}: ok={ok} {msg}")
+        except Exception as e:
+            print(f"[PRIORITY] Nao foi possivel ajustar no Slurm: {e}")
+
     return True
 
 def cancel_job(job_id, user_id=None):
-    """Cancela um job no Slurm"""
+    """Cancela um job no Slurm (via canal blindado af_control)."""
     try:
-        # Primeiro obtém o job_id do Slurm
         conn = get_db_connection()
         cursor = conn.cursor()
-        
+
         cursor.execute(
-            "SELECT job_id, base_name FROM uploads WHERE id = ?",
+            "SELECT job_id, base_name, user_id FROM uploads WHERE id = ?",
             (job_id,)
         )
-        
         result = cursor.fetchone()
         if not result:
             conn.close()
-            return False, "Job não encontrado"
-        
-        slurm_job_id, base_name = result
-        
-        # Verifica permissão (se user_id fornecido)
-        if user_id:
-            cursor.execute(
-                "SELECT user_id FROM uploads WHERE id = ?",
-                (job_id,)
-            )
-            owner = cursor.fetchone()
-            if owner and owner[0] != user_id:
-                conn.close()
-                return False, "Permissão negada: você não é o dono deste job"
-        
-        # Cancela no Slurm
-        result = subprocess.run(
-            ['scancel', str(slurm_job_id)],
-            capture_output=True,
-            text=True,
-            timeout=5
+            return False, "Job nao encontrado"
+
+        slurm_job_id, base_name, owner_id = result
+
+        if user_id and owner_id != user_id:
+            conn.close()
+            return False, "Permissao negada: voce nao e o dono deste job"
+
+        cancelled = True
+        msg = ""
+        if slurm_job_id and str(slurm_job_id).strip().isdigit():
+            try:
+                cancelled, msg = af_cancel(slurm_job_id)
+            except Exception as e:
+                cancelled, msg = False, str(e)
+
+        if not cancelled:
+            conn.close()
+            return False, f"Erro ao cancelar job: {msg}"
+
+        cursor.execute(
+            "UPDATE uploads SET status = 'CANCELADO', updated_at = ? WHERE id = ?",
+            (datetime.now().isoformat(), job_id)
         )
-        
-        if result.returncode == 0:
-            # Atualiza status no banco
-            cursor.execute(
-                "UPDATE uploads SET status = 'CANCELADO', updated_at = ? WHERE id = ?",
-                (datetime.now().isoformat(), job_id)
-            )
-            conn.commit()
-            
-            # Log
-            log_action(user_id or 0, 'Job cancelado', f'{base_name} (Slurm: {slurm_job_id})')
-            
-            conn.close()
-            return True, f"Job {slurm_job_id} cancelado com sucesso"
-        else:
-            conn.close()
-            return False, f"Erro ao cancelar job: {result.stderr}"
-            
+        conn.commit()
+        log_action(user_id or 0, 'Job cancelado', f'{base_name} (Slurm: {slurm_job_id})')
+        conn.close()
+        return True, f"Job {slurm_job_id} cancelado com sucesso"
+
     except Exception as e:
         return False, f"Erro: {str(e)}"
 

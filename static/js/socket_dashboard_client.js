@@ -123,6 +123,12 @@ function updateJobsUI(uploads) {
                     <i class="fas fa-clock me-1"></i>Aguarde...
                 </span>
             `;
+        } else if (upload.status === 'ERRO') {
+            actionHTML = `
+                <button type="button" class="btn-action btn-delete" onclick="showJobLog('${upload.base_name}')">
+                    <i class="fas fa-file-alt me-1"></i>Ver erro
+                </button>
+            `;
         } else {
             actionHTML = '<span class="text-muted small">-</span>';
         }

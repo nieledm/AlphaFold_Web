@@ -69,3 +69,12 @@ serializer = URLSafeTimedSerializer(app.secret_key)
 
 # URL base para download
 BASE_URL = os.getenv("BASE_URL", "http://localhost:5000")
+
+# -------------------------------------------------------------
+# Banco de dados MySQL (item B)
+# -------------------------------------------------------------
+MYSQL_HOST = os.getenv("MYSQL_HOST", "mysql")
+MYSQL_PORT = int(os.getenv("MYSQL_PORT", 3306))
+MYSQL_USER = os.getenv("MYSQL_USER", "alphafold")
+MYSQL_PASSWORD = os.getenv("MYSQL_PASSWORD", "")
+MYSQL_DB = os.getenv("MYSQL_DB", "alphafold_web")

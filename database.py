@@ -1,127 +1,162 @@
-import sqlite3
-import os
-import bcrypt
+"""
+Camada de acesso a dados.
 
-BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-DATABASE = os.path.join(BASE_DIR, 'database.db')
+MIGRACAO EM ANDAMENTO (item B): o backend agora e MySQL via SQLAlchemy (db.py).
+Enquanto os 15 modulos sao convertidos para o ORM, `get_db_connection()` e uma
+PONTE TEMPORARIA que oferece a mesma interface do sqlite3 (conn.execute, cursor,
+context manager, Row com acesso por indice E por chave, placeholder "?") porem
+rodando sobre o engine MySQL. Assim o app funciona em MySQL imediatamente e os
+modulos migram um a um. Quando todos usarem SessionLocal/ORM, esta ponte sai.
+"""
+from db import engine, Base, SessionLocal
+import models  # registra os modelos em Base.metadata
 
-def configure_sqlite(conn):
-    cursor = conn.cursor()
-    cursor.execute("PRAGMA journal_mode=WAL;")
-    cursor.execute("PRAGMA synchronous=NORMAL;")
-    cursor.execute("PRAGMA temp_store=MEMORY;")
-    cursor.execute("PRAGMA locking_mode=NORMAL;")
-    cursor.execute("PRAGMA busy_timeout=5000;")
-    cursor.close()
 
-# def get_db_connection():
-#     """Retorna uma conexão com o banco de dados"""
-#     conn = sqlite3.connect(DATABASE)
-#     conn.row_factory = sqlite3.Row
-#     return conn
+# ---------------------------------------------------------------------------
+# Row estilo sqlite3 (acesso por indice E por chave)
+# ---------------------------------------------------------------------------
+class _Row:
+    __slots__ = ("_keys", "_vals", "_map")
+
+    def __init__(self, keys, vals):
+        self._keys = keys
+        self._vals = tuple(vals)
+        self._map = dict(zip(keys, self._vals))
+
+    def __getitem__(self, k):
+        return self._vals[k] if isinstance(k, int) else self._map[k]
+
+    def get(self, k, default=None):
+        return self._map.get(k, default)
+
+    def keys(self):
+        return list(self._keys)
+
+    def __iter__(self):
+        return iter(self._vals)
+
+    def __len__(self):
+        return len(self._vals)
+
+    def __repr__(self):
+        return "<Row %r>" % (self._map,)
+
+
+class _Cursor:
+    def __init__(self, raw_cursor):
+        self._cur = raw_cursor
+
+    def execute(self, sql, params=None):
+        # sqlite usa "?"; PyMySQL usa "%s". Nenhuma query do app tem "%" literal
+        # no texto SQL (os "%" de LIKE estao nos VALORES dos parametros).
+        if params:
+            self._cur.execute(sql.replace("?", "%s"), tuple(params))
+        else:
+            self._cur.execute(sql)
+        return self
+
+    def _keys(self):
+        return [d[0] for d in self._cur.description] if self._cur.description else []
+
+    def fetchone(self):
+        row = self._cur.fetchone()
+        return None if row is None else _Row(self._keys(), row)
+
+    def fetchall(self):
+        keys = self._keys()
+        return [_Row(keys, r) for r in self._cur.fetchall()]
+
+    @property
+    def lastrowid(self):
+        return self._cur.lastrowid
+
+    @property
+    def rowcount(self):
+        return self._cur.rowcount
+
+    def close(self):
+        self._cur.close()
+
+
+class _Conn:
+    def __init__(self, raw):
+        self._raw = raw
+
+    def execute(self, sql, params=None):
+        cur = _Cursor(self._raw.cursor())
+        return cur.execute(sql, params)
+
+    def cursor(self):
+        return _Cursor(self._raw.cursor())
+
+    def commit(self):
+        self._raw.commit()
+
+    def rollback(self):
+        self._raw.rollback()
+
+    def close(self):
+        self._raw.close()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        # Semantica do "with sqlite3": commit no sucesso, rollback no erro.
+        if exc_type is None:
+            self._raw.commit()
+        else:
+            self._raw.rollback()
+        self._raw.close()
+        return False
+
 
 def get_db_connection():
-    """Retorna uma conexão com o banco de dados"""
-    conn = sqlite3.connect(
-        DATABASE,
-        check_same_thread=False,
-        timeout=10
-    )
-    conn.row_factory = sqlite3.Row
-
-    configure_sqlite(conn)  # <- IMPORTANTE PARA NÃO TER PROBLEMAS DE CONCORRÊNCIA NO SQLITE
-
-    return conn
+    """[TRANSICIONAL] Conexao estilo sqlite3 sobre o engine MySQL (ver docstring do modulo)."""
+    return _Conn(engine.raw_connection())
 
 
+# ---------------------------------------------------------------------------
+# Inicializacao / schema
+# ---------------------------------------------------------------------------
 def init_db():
-    """Inicializa o banco de dados com as tabelas necessárias"""
-    db_dir = os.path.dirname(DATABASE)
-    if db_dir and not os.path.exists(db_dir):
-        os.makedirs(db_dir)
+    """Cria as tabelas (se nao existirem) e um admin padrao se nao houver usuarios."""
+    Base.metadata.create_all(bind=engine)
 
-    conn = get_db_connection()
-    c = conn.cursor()
+    from werkzeug.security import generate_password_hash
+    from models import User
 
-    # Verifica e cria a tabela users se não existir
-    c.execute('''
-        CREATE TABLE IF NOT EXISTS users (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            name TEXT NOT NULL,
-            email TEXT UNIQUE NOT NULL,
-            password TEXT NOT NULL,
-            is_admin INTEGER DEFAULT 0,
-            is_active INTEGER DEFAULT 0
-        )
-    ''')
+    s = SessionLocal()
+    try:
+        if s.query(User).count() == 0:
+            print("Banco vazio detectado. Criando usuario Admin padrao...")
+            admin_email = "admin@aplhafold3"
+            admin_pass = "@Dmin514"
+            admin = User(
+                name="admin",
+                email=admin_email,
+                # werkzeug (compativel com o check_password_hash usado no login)
+                password=generate_password_hash(admin_pass),
+                is_admin=1,
+                is_active=1,
+            )
+            s.add(admin)
+            s.commit()
+            print(f"admin criado: {admin_email} / {admin_pass}")
+    finally:
+        s.close()
 
-    # Verifica e cria a tabela uploads se não existir
-    c.execute('''
-        CREATE TABLE IF NOT EXISTS uploads (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            user_id INTEGER NOT NULL,
-            file_name TEXT NOT NULL,
-            base_name TEXT NOT NULL,
-            status TEXT NOT NULL,
-            created_at TEXT NOT NULL,
-            priority INTEGER DEFAULT 0,
-            details TEXT,
-            job_id VARCHAR(20),
-            updated_at DATETIME,
-            FOREIGN KEY (user_id) REFERENCES users (id)
-        )
-    ''')
 
-    # Verifica e cria a tabela logs se não existir
-    c.execute('''
-    CREATE TABLE IF NOT EXISTS logs (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            user_id INTEGER,
-            action TEXT NOT NULL,
-            timestamp TEXT NOT NULL,
-            details TEXT,
-            FOREIGN KEY (user_id) REFERENCES users (id)
-        )
-    ''')
-
-    # Verifica e cria a tabela config se não existir
-    c.execute('''
-        CREATE TABLE IF NOT EXISTS config (
-            key TEXT PRIMARY KEY,
-            value TEXT
-        )
-    ''')
-
-    # --- Criar Admin Padrão se tabela vazia ---
-    c.execute('SELECT count(*) FROM users')
-    user_count = c.fetchone()[0]
-
-    if user_count == 0:
-        print("Banco vazio detectado. Criando usuário Admin padrão...")
-        admin_email = "admin@aplhafold3"
-        admin_pass = "@Dmin514"
-        
-        # Gera o hash
-        hashed = bcrypt.hashpw(admin_pass.encode('utf-8'), bcrypt.gensalt())
-        
-        c.execute('''
-            INSERT INTO users (name, email, password, is_admin, is_active)
-            VALUES (?, ?, ?, 1, 1)
-        ''', ("admin", admin_email, hashed))
-        print(f"admin criado: {admin_email} / {admin_pass}")
-    # -------------------------------------------------------
-
-    conn.commit()
-    conn.close()
-    
 def get_user_by_email(email):
-    """Busca um usuário pelo e-mail"""
-    with get_db_connection() as conn:
-        c = conn.cursor()
-        c.execute('SELECT * FROM users WHERE email = ?', (email,))
-        return c.fetchone()
+    """Busca um usuario pelo e-mail (retorna Row com acesso por chave)."""
+    conn = get_db_connection()
+    try:
+        return conn.execute("SELECT * FROM users WHERE email = ?", (email,)).fetchone()
+    finally:
+        conn.close()
+
 
 if __name__ == "__main__":
-    print("Iniciando a criação do banco de dados...")
+    print("Inicializando o banco (MySQL)...")
     init_db()
-    print("Banco de dados criado/atualizado com sucesso!")
+    print("Banco pronto.")

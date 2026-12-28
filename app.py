@@ -48,8 +48,20 @@ app.register_blueprint(users_bp)
 from apps.configuration.views import config_bp
 app.register_blueprint(config_bp)
 
-from apps.slurm import slurm_bp
-app.register_blueprint(slurm_bp, url_prefix="/slurm")
+# ==============================================================
+# [ALERTA] BLUEPRINT /slurm/* DESATIVADO (2026-12-28) -- VETOR DO ATAQUE
+# ------------------------------------------------------------------
+# O blueprint abaixo expunha execucao de comando arbitrario SEM
+# autenticacao (POST /slurm/submit executava o campo "cmd" via SSH;
+# /slurm/cancel/<job_id> e /slurm/status/<job_id> injetavam o job_id
+# em shell). NADA no frontend usava essas rotas -- o fluxo legitimo
+# chama submit_slurm_job() direto em apps/alphafold/views.py e a fila
+# usa /api/slurm/queue (monitor_bp, autenticado). Mantido desativado.
+# NAO reativar sem antes: (1) exigir login/admin, (2) remover o campo
+# "cmd", (3) parametrizar o job com inputs validados (ver plano).
+# ==============================================================
+# from apps.slurm import slurm_bp
+# app.register_blueprint(slurm_bp, url_prefix="/slurm")
 
 # ==============================================================
 # FUNÇÕES DE CONTEXTO E INICIALIZAÇÃO

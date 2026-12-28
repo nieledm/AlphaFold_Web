@@ -117,6 +117,11 @@
                                 <span class="text-muted small">
                                     <i class="fas fa-clock me-1"></i>Aguarde...
                                 </span>
+                            {% elif upload['status'] == 'ERRO' %}
+                                <button type="button" class="btn-action btn-delete"
+                                        onclick="showJobLog('{{ upload['base_name'] }}')">
+                                    <i class="fas fa-file-alt me-1"></i>Ver erro
+                                </button>
                             {% else %}
                                 <span class="text-muted small">-</span>
                             {% endif %}
@@ -126,6 +131,24 @@
                 </tbody>
             </table>
         </div>
+    </div>
+
+    <!-- Modal: log/erro do job (somente do proprio usuario) -->
+    <div class="modal fade" id="jobLogModal" tabindex="-1" aria-labelledby="jobLogModalLabel" aria-hidden="true">
+      <div class="modal-dialog modal-lg modal-dialog-scrollable">
+        <div class="modal-content">
+          <div class="modal-header">
+            <h5 class="modal-title" id="jobLogModalLabel">
+              <i class="fas fa-file-alt me-2"></i>Log do job <span id="jobLogName" class="fw-normal"></span>
+            </h5>
+            <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Fechar"></button>
+          </div>
+          <div class="modal-body">
+            <p class="text-muted small mb-2" id="jobLogStatus"></p>
+            <pre id="jobLogContent" style="white-space:pre-wrap; word-break:break-word; max-height:55vh; overflow:auto; background:#0f172a; color:#e2e8f0; padding:1rem; border-radius:8px; font-size:0.8rem; margin:0;"></pre>
+          </div>
+        </div>
+      </div>
     </div>
 </div>
 {% endblock %}
@@ -161,4 +184,34 @@
     <!-- Socket.IO para atualização em tempo real dos jobs -->
     <script src="https://cdn.socket.io/4.5.4/socket.io.min.js"></script>
     <script src="{{ url_for('static', filename='js/socket_dashboard_client.js') }}"></script>
+    <script>
+        // Mostra o log/erro do job (somente do proprio usuario) em um modal.
+        function showJobLog(baseName) {
+            var nameEl = document.getElementById('jobLogName');
+            var statusEl = document.getElementById('jobLogStatus');
+            var contentEl = document.getElementById('jobLogContent');
+            nameEl.textContent = baseName;
+            statusEl.textContent = 'Carregando...';
+            contentEl.textContent = '';
+            var modal = new bootstrap.Modal(document.getElementById('jobLogModal'));
+            modal.show();
+            fetch('/dashboard/job/' + encodeURIComponent(baseName) + '/log')
+                .then(function (r) { return r.json().then(function (d) { return { ok: r.ok, d: d }; }); })
+                .then(function (res) {
+                    if (!res.ok) {
+                        statusEl.textContent = 'Erro';
+                        contentEl.textContent = (res.d && res.d.error) ? res.d.error : 'Nao foi possivel carregar o log.';
+                        return;
+                    }
+                    var d = res.d;
+                    statusEl.textContent = 'Status: ' + d.status + (d.updated_at ? ' \u00b7 atualizado em ' + d.updated_at : '');
+                    contentEl.textContent = (d.error_log && d.error_log.trim()) ? d.error_log
+                        : 'Nenhum log de erro foi registrado para este job ainda. Se ele acabou de falhar, aguarde o monitor coletar o log do cluster.';
+                })
+                .catch(function (err) {
+                    statusEl.textContent = 'Erro';
+                    contentEl.textContent = String(err);
+                });
+        }
+    </script>
 {% endblock %}
